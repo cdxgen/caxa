@@ -95,7 +95,7 @@ Whether you use UPX or not, the final binary structure follows this layout:
 5.  **Footer**: A JSON block near the end of the file.
 6.  **Trailer**: A fixed-size binary trailer storing the payload offset, payload size and footer size, plus the index offset and size for v2.
 
-When executed, the stub reads the trailer and validates the footer and frame index before it touches the disk. On a cold start it extracts the payload into the cache directory under a lock, decoding frames on parallel threads and, on Unix, writing a placeholder for each lazy member; a warm start reuses the directory. It then points `NODE_COMPILE_CACHE` at that directory, sets `CAXA_EXECUTABLE` to its own path, spawns the background prefetcher if placeholders remain (Unix), and runs the command from the footer. On Unix it replaces itself with the Node process (`execve`), skipping the portable runtime's shell wrapper; on Windows it runs Node as a child and passes its exit code on. On the first run the V8 compile cache is populated; subsequent runs reuse it for faster startup.
+When executed, the stub reads the trailer and validates the footer and frame index before it touches the disk. On a cold start it extracts the payload into the cache directory under a lock, decoding frames on parallel threads and, on Unix, writing a placeholder for each lazy member; a warm start reuses the directory. It then points `NODE_COMPILE_CACHE` at that directory if the command runs Node, sets `CAXA_EXECUTABLE` to its own path and `CAXA_APP_DIR` to the extracted directory, spawns the background prefetcher if placeholders remain (Unix), and runs the command from the footer. On Unix it replaces itself with the command's process (`execve`), skipping the portable runtime's shell wrapper; on Windows it runs the command as a child and passes its exit code on. On the first run the V8 compile cache is populated; subsequent runs reuse it for faster startup.
 
 #### Payload Formats
 
@@ -285,7 +285,7 @@ Options:
   -h, --help                             Display help for command.
 ```
 
-`--payload-format` is described under [Payload Formats](#payload-formats), `--lazy` and `--lazy-auto` under [Lazy Members](#lazy-members), and `--no-strip-node` under [Stripped Node Runtime](#stripped-node-runtime). With `--targets-file`, each target takes `output` and `command`, and optionally `metadataFile`, `identifier`, `uncompressionMessage` and `force`. Those are per-target only (the `--metadata-file`, `--identifier` and `-m` flags do not apply in batch mode); the build options, from `--exclude` to `--upx`, apply to every target.
+`--payload-format` is described under [Payload Formats](#payload-formats), `--lazy` and `--lazy-auto` under [Lazy Members](#lazy-members), and `--no-strip-node` under [Stripped Node Runtime](#stripped-node-runtime). A relative `--metadata-file` (or `metadataFile`) is resolved against the output's directory and an absolute one is used as is; its directory must exist. With `--targets-file`, each target takes `output` and `command`, and optionally `metadataFile`, `identifier`, `uncompressionMessage` and `force`. Those are per-target only (the `--metadata-file`, `--identifier` and `-m` flags do not apply in batch mode); the build options, from `--exclude` to `--upx`, apply to every target.
 
 ### Programmatic Usage
 
@@ -364,12 +364,13 @@ export CAXA_TEMP_DIR=/var/opt/my-app
 
 #### V8 Compile Cache
 
-On the first launch the stub creates a `.node-compile-cache` directory inside the extraction directory and points Node's `NODE_COMPILE_CACHE` at it, so V8 bytecode is compiled once and reused on later runs. This is transparent and requires no configuration.
+For a command that runs Node (a `node` executable or the bundled runtime's launcher), the stub creates a `.node-compile-cache` directory inside the extraction directory on the first launch and points Node's `NODE_COMPILE_CACHE` at it, so V8 bytecode is compiled once and reused on later runs. This is transparent and requires no configuration.
 
 - To disable it entirely: `export CAXA_DISABLE_COMPILE_CACHE=1`
 - To store the cache elsewhere (e.g. a writable, persistent path): set your own `NODE_COMPILE_CACHE`, which the stub always respects.
+- A command that starts Node indirectly, for example through a shell script or `env`, gets no cache directory; set `NODE_COMPILE_CACHE` in the script if you want one.
 
-Requires the bundled runtime to be Node.js 22 or newer; it is ignored otherwise and harmless for non-Node runtimes.
+Requires the bundled runtime to be Node.js 22 or newer; it is ignored otherwise and not set for other programs.
 
 #### Environment Variables
 
@@ -385,8 +386,11 @@ Requires the bundled runtime to be Node.js 22 or newer; it is ignored otherwise 
 | `CAXA_PREFETCH`              | Run-time only. `0` disables the background prefetcher of lazy members. Anything else keeps it on (the default).               |
 | `CAXA_PREFETCH_APP`          | Internal. Set by the stub for its own prefetcher process; never visible to the app.                                           |
 | `CAXA_EXECUTABLE`            | Set by the stub for the app: absolute path of the caxa binary. Lazy-member placeholders read it to find the payload.          |
+| `CAXA_APP_DIR`               | Set for the app: the extracted application directory, described below. An inherited value is always overwritten.              |
 | `NODE_COMPILE_CACHE`         | If set, used verbatim as the V8 compile-cache directory for the child process.                                                |
 | `CAXA_DISABLE_COMPILE_CACHE` | If set, the stub does not configure a compile cache.                                                                          |
+
+`CAXA_APP_DIR` is for programs that cannot find their own files, such as a compiled executable that reports virtual paths for its modules. It is an absolute path, on Linux and macOS with symlinks resolved, so it can differ in spelling from the `{{caxa}}` substitution (`/private/var/...` and `/var/...` on macOS). Native binaries, `.sh` outputs and `.app` bundles (where it is `Contents/Resources/application`) all set it. Child processes inherit it, so treat it as a hint about where the app is, not as proof of it.
 
 #### Supply Chain Security
 

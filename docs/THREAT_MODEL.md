@@ -221,6 +221,16 @@ Trust boundary 4: caxa process ←→ external tools (`cargo`, `zig`, `upx`, `st
 
 **Residual risk:** Low.
 
+#### T3.7 — Inherited application directory
+
+**Threat:** An application resolves helper programs through `CAXA_APP_DIR`, and an attacker who controls the environment points it elsewhere.
+
+**Mitigations:**
+
+- the native stub and the `.sh` and `.app` launchers always overwrite an inherited value with the directory they run the app from
+
+**Residual risk:** Low — a process the app starts can change the value for its own children, as with any environment variable.
+
 ### 4. Shell Stub Mode
 
 #### T4.1 — Shell execution environment influence
