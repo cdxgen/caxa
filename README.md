@@ -252,6 +252,8 @@ Arguments:
   command                                The command to run. Paths must be absolute.
                                          The '{{caxa}}' placeholder is substituted for the extraction directory.
                                          The 'node' executable is available at '{{caxa}}/node_modules/.bin/node'.
+                                         With --runtime bun it defaults to '{{caxa}}/app/main'
+                                         ('{{caxa}}/app/main.exe' on Windows).
 
 Options:
   -i, --input <input>                    [Required] Input directory to package.
@@ -261,7 +263,13 @@ Options:
   --metadata-file <path>                 Metadata file name for capturing npm components and dependencies in the bundled binary.
   -F, --no-force                         Don’t overwrite output if it exists.
   -e, --exclude <path...>                Paths to exclude from the build (glob patterns).
-  -N, --no-include-node                  Don’t copy the Node.js executable.
+  --runtime <runtime>                    What runs the application: 'node' (default) bundles Node.js, 'bun' compiles
+                                         --entry with Bun into app/main, 'none' adds no runtime.
+  -N, --no-include-node                  Don’t copy the Node.js executable (the same as --runtime none).
+  --entry <file>                         Entry point to compile with Bun, relative to --input.
+  --bun <path>                           Bun 1.5.0 or later (default: 'bun' on PATH). caxa never downloads it.
+  --bun-mode <mode>                      'bytecode' (default) or 'aot' (experimental in Bun, machine code, no JIT).
+  --bun-build-arg <arg>                  Pass one 'bun build' flag through, as '--flag' or '--flag=value'. Repeatable.
   --no-strip-node                        Bundle the Node.js executable with its symbol table (by default it is
                                          stripped; on macOS it is then signed ad hoc).
   -s, --stub <path>                      Path to the stub.
