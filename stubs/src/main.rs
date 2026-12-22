@@ -2475,15 +2475,17 @@ fn run(config: &Config, exe: &Path, app_dir: &Path) -> Result<i32> {
         return Err("no command defined".into());
     }
 
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]);
-    apply_compile_cache(&mut cmd, app_dir);
-
     // Bypass caxa's portable-node shell wrapper; it only sets the library path.
-    if let Some((real, libs)) = resolve_portable_node(&args[0]) {
-        cmd = Command::new(&real);
-        cmd.args(&args[1..]);
+    let portable = resolve_portable_node(&args[0]);
+    let mut cmd = match &portable {
+        Some((real, _)) => Command::new(real),
+        None => Command::new(&args[0]),
+    };
+    cmd.args(&args[1..]);
+    if runs_node(&args[0]) {
         apply_compile_cache(&mut cmd, app_dir);
+    }
+    if let Some((_, libs)) = portable {
         let key = if cfg!(target_os = "macos") {
             "DYLD_LIBRARY_PATH"
         } else {
@@ -2509,6 +2511,8 @@ fn run(config: &Config, exe: &Path, app_dir: &Path) -> Result<i32> {
         fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf())
     };
     cmd.env("CAXA_EXECUTABLE", caxa_exe);
+    // Replaces an inherited value, such as the one of an outer caxa app.
+    cmd.env("CAXA_APP_DIR", exported_app_dir(app_dir));
     // The prefetch variable is only meaningful to this binary's own prefetch
     // mode; the app must never see it, not even an inherited one.
     cmd.env_remove(PREFETCH_ENV);
@@ -2525,6 +2529,39 @@ fn run(config: &Config, exe: &Path, app_dir: &Path) -> Result<i32> {
         let status = cmd.status().map_err(|e| e.to_string())?;
         Ok(status.code().unwrap_or(1))
     }
+}
+
+/// The app dir as CAXA_APP_DIR: absolute, so it survives a change of directory,
+/// and on Unix with symlinks resolved, like CAXA_EXECUTABLE (and like the paths
+/// Node reports). Windows only makes it absolute, because canonicalize would
+/// give it a \\?\ verbatim path there.
+fn exported_app_dir(app_dir: &Path) -> PathBuf {
+    let resolved = if cfg!(windows) {
+        std::path::absolute(app_dir)
+    } else {
+        fs::canonicalize(app_dir)
+    };
+    resolved.unwrap_or_else(|_| app_dir.to_path_buf())
+}
+
+/// Whether the command's program is Node: caxa's portable launcher, whatever
+/// its name, or an executable named like Node (`node-real` is the binary the
+/// launcher starts).
+fn runs_node(program: &str) -> bool {
+    if resolve_portable_node(program).is_some() {
+        return true;
+    }
+    let Some(name) = Path::new(program).file_name() else {
+        return false;
+    };
+    let mut name = name.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        name.make_ascii_lowercase();
+        if let Some(stem) = name.strip_suffix(".exe") {
+            name = stem.to_string();
+        }
+    }
+    matches!(name.as_str(), "node" | "nodejs" | "node-real")
 }
 
 fn apply_compile_cache(cmd: &mut Command, app_dir: &Path) {

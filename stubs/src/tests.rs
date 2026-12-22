@@ -171,6 +171,64 @@ fn substitute_placeholder() {
     assert_eq!(substitute("plain", "/a"), "plain");
 }
 
+#[test]
+fn node_commands_are_recognised() {
+    for program in ["node", "/app/node_modules/.bin/node", "/usr/bin/nodejs", "/a/node-real"] {
+        assert!(runs_node(program), "{program}");
+    }
+    for program in [
+        "/app/main",
+        "/bin/sh",
+        "bun",
+        "/a/node_modules/.bin/nodemon",
+        "node.sh",
+        "",
+    ] {
+        assert!(!runs_node(program), "{program}");
+    }
+    if cfg!(windows) {
+        assert!(runs_node(r"C:\app\node_modules\.bin\Node.EXE"));
+        assert!(!runs_node(r"C:\app\main.exe"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_portable_launcher_of_any_name_runs_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = dir.path().join("node24");
+    let program = launcher.to_str().unwrap();
+    assert!(!runs_node(program));
+    fs::write(dir.path().join("node24-real"), b"").unwrap();
+    fs::create_dir(dir.path().join("node24-libs")).unwrap();
+    assert!(runs_node(program));
+}
+
+#[test]
+fn exported_app_dir_is_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let exported = exported_app_dir(dir.path());
+    assert!(exported.is_absolute());
+    assert_eq!(
+        fs::canonicalize(&exported).unwrap(),
+        fs::canonicalize(dir.path()).unwrap()
+    );
+    assert!(!exported.to_string_lossy().starts_with(r"\\?\"));
+    // A missing directory is passed through rather than failing the start.
+    assert!(exported_app_dir(Path::new("missing-app-dir")).ends_with("missing-app-dir"));
+}
+
+#[cfg(unix)]
+#[test]
+fn exported_app_dir_resolves_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(exported_app_dir(&link), fs::canonicalize(&real).unwrap());
+}
+
 // --- v2 (CAXAIDX2) ---
 
 /// One whole tar entry as its own byte range, so frames can be assembled at

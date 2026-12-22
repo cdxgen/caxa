@@ -165,9 +165,9 @@ duplicate under a race is harmless.
 Node.js 22+ can persist compiled V8 bytecode to disk via `NODE_COMPILE_CACHE`.
 caxa already reuses a content-addressed extraction directory across runs, which is
 the natural place to keep this cache. The stub sets
-`NODE_COMPILE_CACHE=<appDir>/.node-compile-cache` for the child process unless the
-caller already set `NODE_COMPILE_CACHE`, or opted out with
-`CAXA_DISABLE_COMPILE_CACHE`.
+`NODE_COMPILE_CACHE=<appDir>/.node-compile-cache` for the child process of a
+command that runs Node, unless the caller already set `NODE_COMPILE_CACHE`, or
+opted out with `CAXA_DISABLE_COMPILE_CACHE`.
 
 Effect (cdxgen `--version`, median of warm runs):
 
