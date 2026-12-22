@@ -3316,3 +3316,306 @@ test(
     }
   },
 );
+
+// Sits in test/, which the default excludes drop. Prints what each path
+// argument holds and every file of the extracted app.
+const commandFilesApp = String.raw`
+const fs = require("fs");
+const path = require("path");
+const root = path.join(__dirname, "..");
+const walk = (dir) =>
+  fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const abs = path.join(dir, entry.name);
+    return entry.isDirectory()
+      ? walk(abs)
+      : [path.relative(root, abs).replace(/\\/g, "/")];
+  });
+const args = process.argv.slice(2).map((arg) => {
+  const file = arg.replace(/^--[a-z]+=/, "");
+  if (!fs.existsSync(file)) return null;
+  return fs.statSync(file).isDirectory() ? "dir" : fs.readFileSync(file, "utf8");
+});
+console.log(JSON.stringify({ args, files: walk(root) }));
+`;
+
+function writeFiles(root, files) {
+  fs.rmSync(root, { recursive: true, force: true });
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.join(root, path.dirname(name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), content);
+  }
+}
+
+function buildCommandFiles(args) {
+  return spawnSync(process.execPath, ["build/index.mjs", ...args], {
+    encoding: "utf8",
+  });
+}
+
+test("caxa command files: excludes never drop a file the command names", () => {
+  const fixtureDir = path.resolve("test/e2e-fixture-command-files");
+  const outputBin = path.resolve(
+    "test-output-command-files" + (process.platform === "win32" ? ".exe" : ""),
+  );
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-command-"));
+  try {
+    writeFiles(fixtureDir, {
+      "test/entry.js": commandFilesApp,
+      "test/helper.js": "not named",
+      "secrets/config.json": "config",
+      "secrets/other.json": "not named",
+      "secrets/with space.txt": "spaced",
+      "docs/options.yml": "options",
+      "docs/list.txt": "listed",
+      "data/keep.txt": "kept",
+    });
+    const result = buildCommandFiles([
+      "-i",
+      fixtureDir,
+      "-o",
+      outputBin,
+      "--no-include-node",
+      "--exclude",
+      "test",
+      "secrets/**",
+      "docs",
+      "--",
+      process.execPath,
+      // Named without its extension, as Node allows.
+      "{{caxa}}/test/entry",
+      "{{ caxa }}/secrets/config.json",
+      "{{caxa}}/secrets/with space.txt",
+      "--options={{caxa}}/docs/options.yml",
+      "{{caxa}}/data",
+      "{{caxa}}/data/created-later/",
+      "{{caxa}}/data/*.none",
+      "see:{{caxa}}/docs/list.txt",
+      "text {{caxa}}/absent",
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /keeping ‘test\/entry\.js’/);
+    assert.match(result.stderr, /names ‘absent’/);
+
+    const app = runJson(
+      outputBin,
+      [],
+      lazyEnv(cacheDir, { CAXA_DISABLE_COMPILE_CACHE: "1" }),
+    );
+    assert.deepEqual(app.args.slice(0, 5), [
+      "config",
+      "spaced",
+      "options",
+      "dir",
+      null,
+    ]);
+    assert.deepEqual(app.files.sort(), [
+      "data/keep.txt",
+      "docs/list.txt",
+      "docs/options.yml",
+      "secrets/config.json",
+      "secrets/with space.txt",
+      "test/entry.js",
+    ]);
+  } finally {
+    cleanup(fixtureDir, outputBin, cacheDir);
+  }
+});
+
+test("caxa command files: a command that names a missing file fails the build", () => {
+  const fixtureDir = path.resolve("test/e2e-fixture-command-missing");
+  const extension = process.platform === "win32" ? ".exe" : "";
+  const outputBin = path.resolve("test-output-command-missing" + extension);
+  const secondBin = path.resolve("test-output-command-missing-2" + extension);
+  const targetsFile = path.resolve("test-command-missing-targets.json");
+  try {
+    writeFiles(fixtureDir, { "index.js": "" });
+    for (const command of [
+      ["{{caxa}}/bin/tool"],
+      [process.execPath, "{{caxa}}/missing.js"],
+      [process.execPath, "{{caxa}}/index.js", "--config={{caxa}}/no.json"],
+      // Without the bundled Node, the input has to bring its own.
+      ["{{caxa}}/node_modules/.bin/node", "{{caxa}}/index.js"],
+    ]) {
+      const result = buildCommandFiles([
+        "-i",
+        fixtureDir,
+        "-o",
+        outputBin,
+        "--no-include-node",
+        "--",
+        ...command,
+      ]);
+      assert.equal(result.status, 1, command.join(" "));
+      assert.match(result.stderr, /is not in the input directory/);
+      assert.ok(!fs.existsSync(outputBin));
+    }
+
+    // One bad command stops a batch before any output is written.
+    fs.writeFileSync(
+      targetsFile,
+      JSON.stringify([
+        { output: outputBin, command: [process.execPath, "{{caxa}}/index.js"] },
+        { output: secondBin, command: [process.execPath, "{{caxa}}/no.js"] },
+      ]),
+    );
+    const batch = buildCommandFiles([
+      "-i",
+      fixtureDir,
+      "--targets-file",
+      targetsFile,
+      "--no-include-node",
+    ]);
+    assert.equal(batch.status, 1);
+    assert.match(batch.stderr, /‘\{\{caxa\}\}\/no\.js’/);
+    assert.ok(!fs.existsSync(outputBin) && !fs.existsSync(secondBin));
+  } finally {
+    cleanup(fixtureDir, outputBin, secondBin, targetsFile);
+  }
+});
+
+test("caxa command files: every command of a batch is kept, from the API", async () => {
+  const fixtureDir = path.resolve("test/e2e-fixture-command-batch");
+  const extension = process.platform === "win32" ? ".exe" : "";
+  const outputs = [1, 2].map((n) =>
+    path.resolve(`test-output-command-batch-${n}${extension}`),
+  );
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-command-"));
+  try {
+    writeFiles(fixtureDir, {
+      "test/entry.js": commandFilesApp,
+      "docs/one.txt": "one",
+      "docs/two.txt": "two",
+    });
+    const { caxaBatch } = await import("../build/index.mjs");
+    await caxaBatch({
+      input: fixtureDir,
+      includeNode: false,
+      targets: outputs.map((output, index) => ({
+        output,
+        command: [
+          process.execPath,
+          "{{caxa}}/test/entry.js",
+          `{{caxa}}/docs/${["one", "two"][index]}.txt`,
+        ],
+      })),
+    });
+    const env = lazyEnv(cacheDir, { CAXA_DISABLE_COMPILE_CACHE: "1" });
+    assert.deepEqual(runJson(outputs[0], [], env).args, ["one"]);
+    assert.deepEqual(runJson(outputs[1], [], env).args, ["two"]);
+  } finally {
+    cleanup(fixtureDir, ...outputs, cacheDir);
+  }
+});
+
+test(
+  "caxa command files: .sh and .app outputs, and symlinked commands",
+  { skip: process.platform === "win32" ? "Unix outputs and symlinks" : false },
+  () => {
+    const fixtureDir = path.resolve("test/e2e-fixture-command-outputs");
+    const shell = path.resolve("test-output-command-files.sh");
+    const native = path.resolve("test-output-command-symlink");
+    const bundle = path.resolve("test-output-command-files.app");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-command-"));
+    const env = lazyEnv(cacheDir, {
+      CAXA_DISABLE_COMPILE_CACHE: "1",
+      TMPDIR: cacheDir,
+    });
+    try {
+      writeFiles(fixtureDir, {
+        "test/entry.js": commandFilesApp,
+        "docs/real/one.txt": "one",
+      });
+      // A link to a file, reached through a link to a directory.
+      fs.symlinkSync("real", path.join(fixtureDir, "docs", "current"));
+      fs.symlinkSync("one.txt", path.join(fixtureDir, "docs/real/link.txt"));
+      const command = [
+        process.execPath,
+        "{{caxa}}/test/entry.js",
+        "{{caxa}}/docs/current/link.txt",
+      ];
+      const outputs = [native, shell];
+      if (process.platform === "darwin") outputs.push(bundle);
+      for (const output of outputs) {
+        const result = buildCommandFiles([
+          "-i",
+          fixtureDir,
+          "-o",
+          output,
+          "--no-include-node",
+          "--exclude",
+          "test",
+          "docs",
+          "--",
+          ...command,
+        ]);
+        assert.equal(result.status, 0, result.stderr);
+        // .app is run through its inner script, without `open`.
+        const executable = output.endsWith(".app")
+          ? path.join(
+              output,
+              "Contents",
+              "Resources",
+              path.basename(bundle, ".app"),
+            )
+          : output;
+        assert.deepEqual(runJson(executable, [], env).args, ["one"]);
+      }
+    } finally {
+      cleanup(fixtureDir, shell, native, bundle, cacheDir);
+    }
+  },
+);
+
+test(
+  "caxa command files: Windows finds a program named without .exe",
+  { skip: process.platform !== "win32" ? "Windows only" : false },
+  () => {
+    const fixtureDir = path.resolve("test/e2e-fixture-command-exe");
+    const outputBin = path.resolve("test-output-command-exe.exe");
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-command-"));
+    try {
+      writeFiles(fixtureDir, {});
+      fs.mkdirSync(fixtureDir, { recursive: true });
+      // `*.exe` is one of the default excludes.
+      fs.copyFileSync(process.execPath, path.join(fixtureDir, "tool.exe"));
+      const result = buildCommandFiles([
+        "-i",
+        fixtureDir,
+        "-o",
+        outputBin,
+        "--no-include-node",
+        "--",
+        "{{caxa}}/tool",
+        "--version",
+      ]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        execFileSync(outputBin, [], {
+          encoding: "utf8",
+          env: lazyEnv(cacheDir),
+        }).trim(),
+        process.version,
+      );
+    } finally {
+      cleanup(fixtureDir, outputBin, cacheDir);
+    }
+  },
+);
+
+test("caxa default excludes: no file name belongs to one application", async () => {
+  const { defaultExcludes } = await import("../build/index.mjs");
+  for (const name of [
+    "cdxgen",
+    "cdxgen-secure",
+    "cdxgen-arm64",
+    "cdx-audit",
+    "cdx-arm64",
+    "hbom",
+    "cdx-data/rules.json",
+  ]) {
+    assert.ok(
+      !defaultExcludes.some((pattern) => path.matchesGlob(name, pattern)),
+      `${name} must not be excluded by default`,
+    );
+  }
+});

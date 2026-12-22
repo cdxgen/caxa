@@ -757,13 +757,6 @@ export const defaultExcludes: readonly string[] = Object.freeze([
   "*.exe.sha512",
   "*.sha256",
   "*.sha512",
-  "cdxgen*",
-  "cdxgen-*",
-  "cdxgen-secure*",
-  "cdx-*",
-  "hbom*",
-  "cdxgen-arm64*",
-  "cdx-arm64*",
   "*.yml",
   "*.sh",
   "package-lock.json",
@@ -1053,6 +1046,198 @@ function shouldPruneDirectory(
       matchesGlobCompat(normalizedPath, pattern) ||
       matchesGlobCompat(`${normalizedPath}/__caxa_probe__`, pattern),
   );
+}
+
+const commandPlaceholder = /\{\{\s*caxa\s*\}\}/;
+
+// A token that is one path under the app, alone or as an option's value.
+const wholePathToken = /^(?:-[^=\s{]*=)?\{\{\s*caxa\s*\}\}\/(.*)$/s;
+
+// A path inside a longer token ends at the first of these characters.
+const embeddedPathToken = /\{\{\s*caxa\s*\}\}\/([^\s"'=:;,]+)/g;
+
+// With one of these, what follows the placeholder may be more than a path.
+const notOnlyAPath = /[\s"'`=:;,*?$%|&<>]/;
+
+// The name `segment` has in `directory`. The fallback covers file systems that
+// ignore case or Unicode normalization, where the packaged app must still get
+// the file under the name it has on disk.
+async function findEntryName(
+  directory: string,
+  segment: string,
+): Promise<string | undefined> {
+  const names = await fsp.readdir(directory);
+  if (names.includes(segment)) {
+    return segment;
+  }
+  if (!(await pathExists(path.join(directory, segment)))) {
+    return undefined;
+  }
+  const fold = (name: string) => name.normalize("NFC").toLowerCase();
+  return names.find((name) => fold(name) === fold(segment));
+}
+
+// Looks `reference` up in the input and returns the files and symlinks the app
+// needs for it to exist: none for a directory, or for a path that leaves the
+// input. Returns undefined when nothing is there.
+async function resolveInputPath(
+  input: string,
+  reference: string,
+): Promise<string[] | undefined> {
+  const needed: string[] = [];
+  const resolved: string[] = [];
+  let pending = reference.split("/");
+  let links = 0;
+
+  while (pending.length > 0) {
+    const segment = pending.shift()!;
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (resolved.pop() === undefined) {
+        return needed;
+      }
+      continue;
+    }
+    const directory = path.join(input, ...resolved);
+    if (!(await fsp.stat(directory)).isDirectory()) {
+      return undefined;
+    }
+    const name = await findEntryName(directory, segment);
+    if (name === undefined) {
+      return undefined;
+    }
+    resolved.push(name);
+    const stats = await fsp.lstat(path.join(input, ...resolved));
+    if (stats.isSymbolicLink()) {
+      links += 1;
+      if (links > 40) {
+        return undefined;
+      }
+      needed.push(resolved.join("/"));
+      const target = await fsp.readlink(path.join(input, ...resolved));
+      if (path.isAbsolute(target)) {
+        return needed;
+      }
+      resolved.pop();
+      pending = [...normalizeArchivePath(target).split("/"), ...pending];
+    } else if (pending.length === 0 && stats.isFile()) {
+      needed.push(resolved.join("/"));
+    }
+  }
+  return needed;
+}
+
+// The bundled Node runtime is appended to the payload after the input files
+// (see preparePortableNodeBundle), so a command may name it although the input
+// does not have it. `nodeName` is the runtime's file name.
+function isBundledNodePath(reference: string, nodeName: string): boolean {
+  const [modules, bin, entry, ...rest] = path.posix
+    .normalize(reference)
+    .split("/");
+  if (modules !== "node_modules" || (bin ?? ".bin") !== ".bin") {
+    return false;
+  }
+  if (entry === undefined || entry === "") {
+    return true;
+  }
+  if (process.platform === "win32") {
+    const name = entry.toLowerCase();
+    return (
+      name === nodeName.toLowerCase() ||
+      `${name}.exe` === nodeName.toLowerCase() ||
+      name.endsWith(".dll")
+    );
+  }
+  if (entry === `${nodeName}-libs`) {
+    return true;
+  }
+  return rest.length === 0 && [nodeName, `${nodeName}-real`].includes(entry);
+}
+
+// The input files that the commands name through `{{caxa}}/...`. These are
+// packaged whatever the excludes say, and stay eager under --lazy-auto. A
+// command fails the build when its executable, or an argument that is a single
+// path (alone or as `--option=path`), is not there. A path inside a longer
+// string, and a path ending in `/`, which may be a directory the app creates,
+// are only reported when missing; globs and shell expressions are ignored.
+async function resolveCommandFiles({
+  input,
+  commands,
+  includeNode,
+}: {
+  input: string;
+  commands: string[][];
+  includeNode: boolean;
+}): Promise<Set<string>> {
+  const nodeName = path.basename(await fsp.realpath(process.execPath));
+  const files = new Set<string>();
+
+  // True when `reference` will exist in the app.
+  const keep = async (
+    reference: string,
+    position: number,
+  ): Promise<boolean> => {
+    if (includeNode && isBundledNodePath(reference, nodeName)) {
+      return true;
+    }
+    // Windows appends `.exe` to a program name, and Node tries these
+    // extensions for a script named without one.
+    const suffixes = [""];
+    if (process.platform === "win32") {
+      suffixes.push(".exe");
+    }
+    if (position > 0) {
+      suffixes.push(".js", ".json", ".node");
+    }
+    for (const suffix of suffixes) {
+      const needed = await resolveInputPath(input, `${reference}${suffix}`);
+      if (needed) {
+        for (const file of needed) {
+          files.add(file);
+        }
+        // The portable Node launcher's twin, when the input brings its own.
+        if (position === 0) {
+          for (const file of (await resolveInputPath(
+            input,
+            `${reference}${suffix}-real`,
+          )) ?? []) {
+            files.add(file);
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const command of commands) {
+    for (const [position, token] of command.entries()) {
+      const normalized = normalizeArchivePath(token);
+      const whole = normalized.match(wholePathToken)?.[1];
+      if (whole !== undefined && !commandPlaceholder.test(whole)) {
+        if (await keep(whole, position)) {
+          continue;
+        }
+        if (!notOnlyAPath.test(whole) && !whole.endsWith("/")) {
+          throw new Error(
+            `The command names ‘${token}’, but ‘${whole}’ is not in the input directory ‘${input}’.`,
+          );
+        }
+      }
+      for (const [, reference] of normalized.matchAll(embeddedPathToken)) {
+        // A glob or shell expression stands for no one file, so there is
+        // nothing to report.
+        if (!(await keep(reference, position)) && !/[*?$%]/.test(reference)) {
+          console.warn(
+            `caxa: the command names ‘${reference}’ in ‘${token}’, which is not in the input directory ‘${input}’.`,
+          );
+        }
+      }
+    }
+  }
+  return files;
 }
 
 async function walkFiles(
@@ -1901,9 +2086,20 @@ async function validateOutput(output: string, force: boolean): Promise<void> {
 async function collectFiles(
   input: string,
   exclude: readonly string[],
+  commandFiles: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
   const files: string[] = [];
   await walkFiles(input, input, exclude, files);
+  // Added after the walk, so a pruned directory cannot hide a command's file.
+  const walked = new Set(files);
+  for (const file of commandFiles) {
+    if (!walked.has(file)) {
+      console.log(
+        `caxa: keeping ‘${file}’, which the command names, although it is excluded.`,
+      );
+      files.push(file);
+    }
+  }
   return files.sort((left, right) => left.localeCompare(right));
 }
 
@@ -2347,10 +2543,11 @@ function compareCodeUnits(left: string, right: string): number {
 //
 // With `auto` (--lazy-auto / CAXA_LAZY_AUTO), every native executable of at
 // least LAZY_SMALL_MEMBER is added on top of the pattern matches; #! scripts
-// need an explicit --lazy glob. `commands` carries every target's command:
-// every input file it names stays eager — its executable, or its first run
-// would exec a placeholder instead of the app, and its arguments, which the
-// executable may read.
+// need an explicit --lazy glob. `commandFiles` holds the input files that any
+// target's command names (see resolveCommandFiles); they stay eager — the
+// executable, or its first run would exec a placeholder instead of the app,
+// and the arguments, which the executable may read. The bundled Node runtime
+// is not among `files`, so it can never be selected here.
 async function selectLazyMembers({
   input,
   files,
@@ -2358,7 +2555,7 @@ async function selectLazyMembers({
   framed,
   output,
   auto = false,
-  commands = [],
+  commandFiles = new Set(),
 }: {
   input: string;
   files: string[];
@@ -2366,7 +2563,7 @@ async function selectLazyMembers({
   framed: boolean;
   output: string;
   auto?: boolean;
-  commands?: string[][];
+  commandFiles?: ReadonlySet<string>;
 }): Promise<string[]> {
   const envPatterns = lazyPatternsFromEnv();
   const envAuto = lazyAutoFromEnv();
@@ -2395,25 +2592,6 @@ async function selectLazyMembers({
       );
     }
     return [];
-  }
-
-  // Relative paths (inside the input) of every file the commands name, plus
-  // the portable-node launcher's -real twin of the executable. The bundled
-  // Node runtime itself is appended to the archive from a staging directory
-  // outside `files` (preparePortableNodeBundle in createPayloadArchive), so it
-  // can never be selected here.
-  const commandFiles = new Set<string>();
-  for (const command of commands) {
-    command.forEach((token, position) => {
-      for (const [, rel] of normalizeArchivePath(token).matchAll(
-        /\{\{\s*caxa\s*\}\}\/([^\s"'=:;,]+)/g,
-      )) {
-        commandFiles.add(rel);
-        if (position === 0) {
-          commandFiles.add(`${rel}-real`);
-        }
-      }
-    });
   }
 
   const all = [
@@ -3177,7 +3355,12 @@ export async function caxaBatch({
     resolvePayloadFormat(payloadFormat, target.output);
   }
 
-  const files = await collectFiles(input, exclude);
+  const commandFiles = await resolveCommandFiles({
+    input,
+    commands: targets.map((target) => target.command),
+    includeNode,
+  });
+  const files = await collectFiles(input, exclude, commandFiles);
   const { components, dependencies } = await collectMetadata(
     input,
     files,
@@ -3194,7 +3377,7 @@ export async function caxaBatch({
     framed: isFramedPayload(compression, batchPayloadFormat),
     output: targets[0].output,
     auto: lazyAuto,
-    commands: targets.map((target) => target.command),
+    commandFiles,
   });
 
   const payloadPath = createPayloadTempPath(
@@ -3305,7 +3488,12 @@ export default async function caxa({
     throw new Error(`Input isn’t a directory: ‘${input}’.`);
 
   if (!exclude) exclude = defaultExcludes;
-  const files = await collectFiles(input, exclude);
+  const commandFiles = await resolveCommandFiles({
+    input,
+    commands: [command],
+    includeNode,
+  });
+  const files = await collectFiles(input, exclude, commandFiles);
   const { components, dependencies } = await collectMetadata(
     input,
     files,
@@ -3326,7 +3514,7 @@ export default async function caxa({
       isFramedPayload(compression, payloadFormatForOutput),
     output,
     auto: lazyAuto,
-    commands: [command],
+    commandFiles,
   });
 
   if (output.endsWith(".app")) {

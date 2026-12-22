@@ -82,6 +82,7 @@ Trust boundary 4: caxa process ←→ external tools (`cargo`, `zig`, `upx`, `st
 
 - `defaultExcludes` remove common VCS, CI, docs, tests, sourcemaps, declarations, and package metadata
 - users can provide stricter excludes for their own project layout
+- a file that the command names through `{{caxa}}/...` is packaged even when an exclude matches it, and the build output says so
 
 **Residual risk:** Medium — application-specific secrets can still be included if users do not exclude them.
 

@@ -4,6 +4,10 @@
 
 This is a high-performance fork of `caxa`. Version 4.0 rewrites the runtime stub in Rust and is built for large applications: the payload is compressed and extracted in parallel frames, executables that most runs never touch are extracted on first use, large files decode straight into place, and the bundled Node runtime is stripped. Version 3.0 introduced portable Node bundling and zstd-compressed native payloads on top of the build/runtime improvements from the 2.x line. Version 3.1 focused on binary size and startup latency: high-ratio zstd payloads by default, a leaner UPX strategy, and an on-disk V8 compile cache.
 
+### Upgrading from 4.x
+
+Version 5 no longer excludes top-level files and directories whose names start with `cdxgen`, `cdx-` or `hbom`. These patterns were meant for cdxgen's own earlier build outputs and dropped other applications' files of the same names. If your input directory holds such files that must stay out of the binary, pass them to `--exclude`, along with any defaults you still want.
+
 ### What's new in v4.0.1
 
 The metadata file describes the payload more accurately (see [Supply Chain Security](#supply-chain-security)). Dependencies now resolve to the version Node actually loads, installed optional and peer dependencies are linked, and the binary's parent component depends on the rest of the graph. The Node runtime's bundled libraries are listed as shipped, and the libraries the build host had loaded are no longer listed. Lazy members are recorded with `cdx:caxa:lazyMember`.
@@ -206,7 +210,9 @@ If the application bundles large native executables that most runs never start (
 $ npx caxa --input "." --output "my-app" --lazy-auto -- "{{caxa}}/node_modules/.bin/node" "{{caxa}}/dist/index.js"
 ```
 
-`--exclude` patterns **replace** caxa's default excludes rather than adding to them. The defaults drop dotfiles such as `.git`, lock files, `*.sh` and `*.yml`, top-level `docs/` and `test/`, earlier build outputs and `binary-metadata.json`, and the docs, tests, declarations, source maps and tool configs inside `node_modules`. From the CLI, repeat any defaults you still want; from the API, extend `defaultExcludes` (see [Programmatic Usage](#programmatic-usage)).
+`--exclude` patterns **replace** caxa's default excludes rather than adding to them. The defaults drop dotfiles such as `.git`, lock files, `*.sh` and `*.yml`, top-level `docs/` and `test/`, Windows executables, checksum files and `binary-metadata.json`, and the docs, tests, declarations, source maps and tool configs inside `node_modules`. From the CLI, repeat any defaults you still want; from the API, extend `defaultExcludes` (see [Programmatic Usage](#programmatic-usage)).
+
+A file that the command names through `{{caxa}}/...` is packaged whatever the excludes say, default or your own, and caxa reports when it keeps one that was excluded. Only the named file is kept (and, for a symlink, what it points to), not the files it loads. The build fails when the program, or an argument that is a single path (`{{caxa}}/...` or `--option={{caxa}}/...`), is not in the input directory; the bundled Node runtime is the exception, since caxa adds it. A path inside a longer string is reported but does not fail the build. End the path of a directory that the application creates at run time with `/`.
 
 pnpm is also supported. Below is how `cdxgen` SEA binaries gets created.
 
