@@ -50,6 +50,7 @@ jobs:
   # The `--runtime bun` tests, which are skipped where Bun 1.5.0 is missing.
   # The zip checksums are those in the release's SHASUMS256.txt.
   bun:
+    name: bun (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -90,9 +91,14 @@ jobs:
           check="sha256sum"
           command -v sha256sum >/dev/null || check="shasum -a 256"
           echo "$BUN_SHA256  bun.zip" | $check -c -
-          unzip -q bun.zip
           bun="$RUNNER_TEMP/bun-$BUN_PLATFORM/bun"
-          if [ "$RUNNER_OS" = Windows ]; then bun="$bun.exe"; fi
+          # The Windows runners have no unzip.
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x -bso0 bun.zip
+            bun="$bun.exe"
+          else
+            unzip -q bun.zip
+          fi
           "$bun" --version
           echo "CAXA_TEST_BUN=$bun" >> "$GITHUB_ENV"
       - run: |
