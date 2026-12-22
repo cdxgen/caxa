@@ -32,7 +32,8 @@ The following are considered genuine security issues in caxa:
 - **Arbitrary code execution in caxa itself** — A crafted project tree, environment variable, archive entry, or runtime parameter causes the TypeScript builder or Rust runtime stub to execute attacker-controlled code outside the intended packaged application process.
 - **Unsafe extraction / path traversal** — A packaged payload can write files outside the intended extraction directory, overwrite unrelated host files, or bypass extraction path checks.
 - **Portable runtime bundling bypasses** — A packaged Node runtime or its supporting shared libraries are resolved from attacker-controlled locations instead of the intended bundled files.
-- **Command injection during build** — User-controlled values escape the intended `upx`, `cargo`, or other subprocess command boundaries used by caxa.
+- **Command injection during build** — User-controlled values escape the intended `upx`, `cargo`, `bun`, or other subprocess command boundaries used by caxa.
+- **Code loaded from the build or run directory** — A `bunfig.toml`, `.env` or other file in a directory makes `bun build`, as caxa runs it, or a binary caxa built with Bun load or run something that was not packaged, apart from the Bun environment variables and the loading of code from disk documented in the README.
 - **Supply-chain integrity issues** — Compromise of published npm packages, release artifacts, GitHub Actions workflows, or the prebuilt Rust stub binaries.
 - **Extraction cache isolation failures** — A vulnerability that lets one packaged application incorrectly reuse or poison another application's extracted cache contents.
 - **Unexpected inclusion of sensitive files by default** — A default packaging behavior that unintentionally includes secrets, credentials, or host-specific sensitive material from the input tree.
@@ -44,7 +45,7 @@ The following are generally **not** considered security issues in caxa:
 
 - **Vulnerabilities in the packaged application** — caxa packages existing Node.js applications. Bugs in the packaged app or its dependencies are the responsibility of that application's maintainers.
 - **Intentional visibility of packaged source code** — caxa is a packaging tool, not a code-obfuscation or DRM product. Extracted application files being readable on disk is expected behavior.
-- **Third-party runtime vulnerabilities** — Vulnerabilities in Node.js, UPX, Rust/zig toolchains, package managers, or operating system libraries should be reported to those upstream projects unless caxa introduces a distinct exploit path.
+- **Third-party runtime vulnerabilities** — Vulnerabilities in Node.js, Bun, UPX, Rust/zig toolchains, package managers, or operating system libraries should be reported to those upstream projects unless caxa introduces a distinct exploit path.
 - **Large application size or extraction time by itself** — caxa intentionally packages application trees. General resource consumption from large inputs is expected unless it exposes a specific algorithmic complexity or bounds-check failure.
 - **Manual misconfiguration** — Opting out of the bundled Node runtime with `--no-include-node`, using custom stubs in unsupported ways, or explicitly choosing insecure custom build inputs, is not by itself a caxa vulnerability.
 - **Automated scanner findings without impact** — Reports consisting only of dependency CVEs or static scanner output without a demonstrated exploit path in caxa.
@@ -103,6 +104,7 @@ caxa includes several security-relevant controls and defaults:
 - Zip-slip protection during extraction
 - Lock-based extraction to reduce cache corruption
 - Portable Node bundling with explicit shared-library handling
+- Bun builds that ignore `bunfig.toml` and `.env`, with a fixed list of pass-through flags and no download of Bun
 - Content-addressed cache reuse for identical payloads
 - Conservative default excludes for non-runtime `node_modules` content
 

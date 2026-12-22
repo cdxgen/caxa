@@ -8,7 +8,7 @@ caxa packages a Node.js application into a self-extracting executable by:
 
 1. Collecting files from an input directory
 2. Applying default and user-provided exclude rules
-3. Bundling a portable Node runtime when requested
+3. Bundling a portable Node runtime, or compiling the entry point into an executable with Bun (`--runtime bun`)
 4. Creating a compressed tar payload (`gzip`, one `zstd` stream, or independent `zstd` frames with an index)
 5. Appending the payload, frame index and footer metadata to a native Rust stub
 6. Extracting the payload to a local cache directory and launching the packaged command; lazy members are extracted on their first run, or by a background prefetcher
@@ -45,7 +45,7 @@ caxa operates in four primary modes:
 └──────────────────────────────────────────────────────────────────────┘
 
 Trust boundary 3: caxa release process ←→ published npm package / artifacts
-Trust boundary 4: caxa process ←→ external tools (`cargo`, `zig`, `upx`, `strip`, `codesign`) and platform loaders
+Trust boundary 4: caxa process ←→ external tools (`bun`, `cargo`, `zig`, `upx`, `strip`, `codesign`) and platform loaders
 ```
 
 ## Threat Actors
@@ -96,6 +96,40 @@ Trust boundary 4: caxa process ←→ external tools (`cargo`, `zig`, `upx`, `st
 - temp payloads are created outside the packaged tree and removed after use
 
 **Residual risk:** Low.
+
+#### T1.4 — The directory a Bun build runs in
+
+**Threat:** `bun build` reads `bunfig.toml` and `.env` from its working directory, which may belong to a project nobody has vetted. A `bunfig.toml` there can replace the entry point or define constants, and `.env` values reach build-time macros. A `bun` planted in that directory could also be picked up.
+
+**Mitigations:**
+
+- every Bun process gets an empty `--config` file and `--no-env-file`, and `BUN_OPTIONS` and `BUN_BE_BUN` are removed from its environment
+- Bun is run without a shell from `--bun` or an absolute `PATH` entry, and is never downloaded
+- `--bun-build-arg` accepts a fixed list of flags, with values only in the joined form, so a config, preload, env-file, autoload or target flag cannot be passed
+- executables are built with `bunfig.toml`, `.env`, `tsconfig.json` and `package.json` autoloading off
+
+**Residual risk:** Medium — the input is still code to be packaged: in `bytecode` mode its macros run during the build, and its `tsconfig.json` and `package.json` shape module resolution. Running caxa itself through `bunx` inside such a directory is outside these controls.
+
+#### T1.5 — Environment of a Bun executable
+
+**Threat:** An attacker who controls the environment of a finished binary changes what it runs.
+
+**Mitigations:**
+
+- AOT executables refuse the `--preload` that `BUN_OPTIONS` would add, since it names code that was not compiled into them
+
+**Residual risk:** Medium — Bun honours `BUN_BE_BUN` in both modes and `BUN_OPTIONS` in bytecode mode, as Node.js honours `NODE_OPTIONS`. caxa does not filter the environment of the application.
+
+#### T1.6 — Code in the directory a Bun executable is started in
+
+**Threat:** An executable that imports a package that was not compiled into it looks for it in the `node_modules` of the current directory and runs it. A project that such a program scans can plant the package. This happens in `bytecode` executables for names computed at run time and for files of external packages, and in AOT executables as soon as one package is left external or `--aot-allow-code-from-disk` is passed.
+
+**Mitigations:**
+
+- AOT executables with nothing left external refuse code that was not compiled into them
+- the README tells authors of programs that run in untrusted directories to use `--bun-mode aot` and leave nothing external
+
+**Residual risk:** High for programs with such imports that are started in untrusted directories; Low for AOT executables with nothing left external.
 
 ### 2. Archive Creation and Portable Node Bundling
 
@@ -284,6 +318,7 @@ Trust boundary 4: caxa process ←→ external tools (`cargo`, `zig`, `upx`, `st
 ## Operational Guidance
 
 - Package untrusted projects only in isolated environments
+- Unset `BUN_BE_BUN` and `BUN_OPTIONS` where a Bun-built binary runs in an environment you do not trust
 - Use explicit `--identifier` values when shared cache reuse is not desired
 - Review and tighten excludes for projects with secrets or large non-runtime assets
 - Prefer native stub outputs over shell stub outputs where possible

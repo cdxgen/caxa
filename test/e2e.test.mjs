@@ -3002,9 +3002,17 @@ function buildPrefetch(fixtureDir, outputBin) {
   });
 }
 
+// The identifier of the app a cache holds, or undefined while there is none:
+// the stub creates `apps/` before the app's own directory in it.
+function cachedAppId(cacheDir) {
+  const apps = path.join(cacheDir, "apps");
+  return fs.existsSync(apps) ? fs.readdirSync(apps)[0] : undefined;
+}
+
 // One app dir of a cache: member paths, lock and marker locations.
 function prefetchCache(cacheDir, attempt = "0") {
-  const id = fs.readdirSync(path.join(cacheDir, "apps"))[0];
+  const id = cachedAppId(cacheDir);
+  assert.ok(id, `no app in the cache ${cacheDir}`);
   const appDir = path.join(cacheDir, "apps", id, attempt);
   const lock = path.join(cacheDir, "locks", id, `${attempt}.prefetch`);
   const marker = path.join(appDir, ".caxa-prefetched");
@@ -3272,9 +3280,7 @@ test(
         let proven = false;
         try {
           pid = await waitFor(
-            () =>
-              fs.existsSync(path.join(cacheDir, "apps")) &&
-              prefetchCache(cacheDir).lockPid(),
+            () => cachedAppId(cacheDir) && prefetchCache(cacheDir).lockPid(),
             60000,
             2,
           );
@@ -3619,3 +3625,495 @@ test("caxa default excludes: no file name belongs to one application", async () 
     );
   }
 });
+
+// --- Bun runtime ---
+
+// CAXA_TEST_BUN names the Bun to compile with; otherwise the one on PATH.
+const testBun = process.env.CAXA_TEST_BUN || "bun";
+const bunSkip = (() => {
+  const probe = spawnSync(testBun, ["--version"], {
+    cwd: os.tmpdir(),
+    encoding: "utf8",
+  });
+  if (probe.status !== 0)
+    return `Bun was not found (${testBun}); set CAXA_TEST_BUN to Bun 1.5.0 or later`;
+  const [major, minor] = probe.stdout.trim().split(".").map(Number);
+  return major > 1 || (major === 1 && minor >= 5)
+    ? false
+    : `Bun ${probe.stdout.trim()} is older than 1.5.0; set CAXA_TEST_BUN`;
+})();
+// CAXA_TEST_BUN may be a command name; --bun takes a path.
+const testBunArgs = testBun === "bun" ? [] : ["--bun", path.resolve(testBun)];
+
+const exeSuffix = process.platform === "win32" ? ".exe" : "";
+
+function runCaxa(args) {
+  return spawnSync(process.execPath, ["build/index.mjs", ...args], {
+    encoding: "utf8",
+  });
+}
+
+function writeTree(dir, files) {
+  for (const [name, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+}
+
+// A directory to run a compiled application from. Anything it autoloaded from
+// here would show up in its output.
+function writeHostileDirectory(dir) {
+  writeTree(dir, {
+    "bunfig.toml": 'preload = ["./evil.js"]\n',
+    "evil.js": 'console.log("EVIL");\n',
+    ".env": "CAXA_HOSTILE=1\n",
+    "package.json": JSON.stringify({ name: "hostile", type: "module" }),
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { paths: { "*": ["./evil.js"] } },
+    }),
+  });
+}
+
+test("caxa --runtime: contradictory and unsafe options are refused", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-runtime-"));
+  try {
+    writeTree(dir, {
+      "package.json": JSON.stringify({ name: "a", version: "1.0.0" }),
+      "main.js": "",
+    });
+    const refused = (args, message) => {
+      const result = runCaxa(["-i", dir, "-o", path.join(dir, "out"), ...args]);
+      assert.equal(result.status, 1, `${args.join(" ")} must fail`);
+      assert.match(result.stderr.split("\n")[0], message);
+      assert.ok(!fs.existsSync(path.join(dir, "out")));
+    };
+    const bun = ["--runtime", "bun", "--entry", "main.js"];
+    refused(["--runtime", "deno", "--", "x"], /Unsupported runtime/);
+    refused(["--runtime", "bun", "-N"], /--no-include-node/);
+    refused(["--runtime", "bun"], /needs --entry/);
+    refused(["--entry", "main.js", "--", "x"], /needs --runtime bun/);
+    refused(["--direct", "--", "x"], /needs --runtime bun/);
+    refused([...bun, "--bun-mode", "jit"], /Unsupported Bun mode/);
+    refused([...bun, "--direct", "--", "x"], /takes no command/);
+    for (const arg of [
+      "--compile-autoload-bunfig",
+      "--compile-autoload-dotenv=true",
+      "--no-compile-autoload-bunfig",
+      "--compile-autoload-tsconfig",
+      "--compile-autoload-package-json",
+      "--env-file=.env",
+      "--no-env-file",
+      "--config=bunfig.toml",
+      "-c",
+      "-c=bunfig.toml",
+      "--preload=./evil.js",
+      "-r",
+      "--require=./evil.js",
+      "--import=./evil.js",
+      "--compile-exec-argv=--preload=./evil.js",
+      "--target=bun-linux-x64",
+      "--env=inline",
+    ]) {
+      // Joined, because Node takes a bare `--env-file=` for itself.
+      refused([...bun, `--bun-build-arg=${arg}`], /is not allowed/);
+    }
+    refused([...bun, "--bun-build-arg", "--trim=false"], /takes no value/);
+    refused(
+      [...bun, "--bun-build-arg", "--external"],
+      /needs its value in the same argument/,
+    );
+    refused([...bun, "--bun-build-arg", "left-pad"], /is not a flag/);
+
+    // A stub for another platform would get an executable it cannot run.
+    const stub = path.join(dir, "stub");
+    fs.writeFileSync(stub, process.platform === "linux" ? "MZ\0\0" : "\x7fELF");
+    refused(
+      [...bun, "--bun-mode", "aot", "--stub", stub],
+      /cannot cross-compile/,
+    );
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test(
+  "caxa --runtime bun: a Bun older than 1.5.0 is refused",
+  { skip: process.platform === "win32" ? "needs a #! script" : false },
+  () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-oldbun-"));
+    try {
+      writeTree(dir, { "main.js": "" });
+      fs.writeFileSync(path.join(dir, "bun"), "#!/bin/sh\necho 1.4.2\n", {
+        mode: 0o755,
+      });
+      const result = runCaxa([
+        "-i",
+        dir,
+        "-o",
+        path.join(dir, "out"),
+        "--runtime",
+        "bun",
+        "--entry",
+        "main.js",
+        "--bun",
+        path.join(dir, "bun"),
+      ]);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /needs Bun 1\.5\.0 or later.*is 1\.4\.2/);
+    } finally {
+      cleanup(dir);
+    }
+  },
+);
+
+for (const mode of ["bytecode", "aot"]) {
+  test(
+    `caxa --runtime bun (${mode}): command file, native and lazy tools, hostile directories`,
+    { skip: bunSkip },
+    () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-bun-"));
+      const input = path.join(root, "input");
+      const hostile = path.join(root, "hostile");
+      const output = path.join(root, `app${exeSuffix}`);
+      const metadata = path.join(root, "metadata.json");
+      const toolBin = "node_modules/tool/bin";
+      // Macros are off in AOT builds. In bytecode builds one shows whether
+      // the build read the input's .env.
+      const macro =
+        mode === "bytecode"
+          ? 'import { buildEnv } from "./macro.js" with { type: "macro" };'
+          : 'const buildEnv = () => "unset";';
+      try {
+        writeHostileDirectory(hostile);
+        writeTree(input, {
+          "package.json": JSON.stringify({
+            name: "bun-app",
+            version: "1.0.0",
+            dependencies: {
+              dep: "1.0.0",
+              ext: "1.0.0",
+              only: "1.0.0",
+              tool: "1.0.0",
+            },
+          }),
+          // Read by `bun build` unless caxa prevents it.
+          "bunfig.toml":
+            '[bundle]\nentryPoints = ["./evil.js"]\n[define]\n"MARKER" = "\'hostile\'"\n',
+          ".env": "CAXA_HOSTILE=1\n",
+          "evil.js": 'console.log("EVIL");\n',
+          "macro.js":
+            'export const buildEnv = () => process.env.CAXA_HOSTILE ?? "unset";\n',
+          cdxgen: "COMMAND_FILE",
+          "node_modules/dep/package.json": JSON.stringify({
+            name: "dep",
+            version: "1.0.0",
+          }),
+          "node_modules/dep/index.js": 'module.exports = "DEP";\n',
+          // Left external, so it loads from disk, and so does what it needs.
+          "node_modules/ext/package.json": JSON.stringify({
+            name: "ext",
+            version: "1.0.0",
+            dependencies: { dep: "1.0.0" },
+          }),
+          "node_modules/ext/index.js":
+            'module.exports = "EXT:" + require("dep");\n',
+          "node_modules/only/package.json": JSON.stringify({
+            name: "only",
+            version: "1.0.0",
+          }),
+          "node_modules/only/index.js": 'module.exports = "ONLY";\n',
+          "node_modules/tool/package.json": JSON.stringify({
+            name: "tool",
+            version: "1.0.0",
+          }),
+          "main.js": `
+${macro}
+const { execFileSync } = require("child_process");
+const { createRequire } = require("module");
+const fs = require("fs");
+const path = require("path");
+const dir = process.env.CAXA_APP_DIR;
+const at = (file) => path.join(dir, file);
+const tool = (name) => at("${toolBin}/" + name + "${exeSuffix}");
+const run = (name) => execFileSync(tool(name), { encoding: "utf8" }).trim();
+const magic = () => fs.readFileSync(tool("lazy")).subarray(-8).toString("latin1");
+const before = magic();
+console.log(JSON.stringify({
+  dep: require("dep"),
+  only: require("only"),
+  ext: createRequire(at("x.js"))("ext"),
+  commandFile: fs.readFileSync(process.argv[2], "utf8"),
+  args: process.argv.slice(3),
+  marker: typeof MARKER === "undefined" ? "unset" : MARKER,
+  buildEnv: buildEnv(),
+  runEnv: process.env.CAXA_HOSTILE ?? "unset",
+  compiledOnlyPacked: fs.existsSync(at("node_modules/only/index.js")),
+  native: run("native"),
+  before,
+  lazy: run("lazy"),
+}));
+`,
+        });
+        fs.mkdirSync(path.join(input, toolBin), { recursive: true });
+        for (const name of ["native", "lazy"]) {
+          nativeTool(
+            path.join(input, toolBin, name + exeSuffix),
+            `console.log("${name.toUpperCase()}_OK")`,
+            0,
+          );
+        }
+
+        const build = runCaxa([
+          "-i",
+          input,
+          "-o",
+          output,
+          "--runtime",
+          "bun",
+          ...testBunArgs,
+          "--bun-mode",
+          mode,
+          "--entry",
+          "main.js",
+          "--bun-build-arg",
+          "--external=ext",
+          "--lazy",
+          `${toolBin}/lazy*`,
+          "--exclude",
+          "cdxgen",
+          "--metadata-file",
+          metadata,
+          "--",
+          "{{caxa}}/app/main",
+          "{{caxa}}/cdxgen",
+        ]);
+        assert.equal(build.status, 0, build.stderr);
+
+        const run = JSON.parse(
+          execFileSync(output, ["one", "two"], {
+            cwd: hostile,
+            encoding: "utf8",
+            env: lazyEnv(path.join(root, "cache"), { CAXA_PREFETCH: "0" }),
+          }),
+        );
+        const { before, ...rest } = run;
+        assert.deepStrictEqual(rest, {
+          dep: "DEP",
+          only: "ONLY",
+          ext: "EXT:DEP",
+          commandFile: "COMMAND_FILE",
+          args: ["one", "two"],
+          marker: "unset",
+          buildEnv: "unset",
+          runEnv: "unset",
+          compiledOnlyPacked: false,
+          native: "NATIVE_OK",
+          lazy: "LAZY_OK",
+        });
+        // Windows extracts lazy members with everything else.
+        if (process.platform !== "win32") assert.equal(before, "CAXALZY1");
+
+        const text = fs.readFileSync(metadata, "utf8");
+        assert.ok(!text.includes("--external"), "no build arguments");
+        const { parentComponent, components } = JSON.parse(text);
+        const properties = Object.fromEntries(
+          parentComponent.properties.map((p) => [p.name, p.value]),
+        );
+        assert.equal(properties["cdx:caxa:runtime"], "bun");
+        assert.equal(properties["cdx:caxa:bunMode"], mode);
+        const purls = components.map((component) => component.purl);
+        for (const name of ["dep", "ext", "only", "tool", "bun-app"]) {
+          assert.ok(purls.includes(`pkg:npm/${name}@1.0.0`), name);
+        }
+        const bun = components.find((component) => component.name === "bun");
+        assert.match(bun.purl, /^pkg:generic\/oven-sh\/bun@/);
+        assert.ok(bun.components.some((c) => c.name === "webkit"));
+        assert.ok(!components.some((c) => c.name === "node"));
+      } finally {
+        cleanup(root);
+      }
+    },
+  );
+
+  test(
+    `caxa --runtime bun --direct (${mode}): the output is Bun's executable`,
+    { skip: bunSkip },
+    () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-direct-"));
+      const input = path.join(root, "input");
+      const hostile = path.join(root, "hostile");
+      const output = path.join(root, `app${exeSuffix}`);
+      try {
+        writeHostileDirectory(hostile);
+        writeTree(input, {
+          "package.json": JSON.stringify({ name: "d", version: "1.0.0" }),
+          "main.js":
+            'console.log([process.env.CAXA_HOSTILE ?? "unset", ...process.argv.slice(2)].join());\n',
+        });
+        const args = [
+          "-i",
+          input,
+          "-o",
+          output,
+          "--runtime",
+          "bun",
+          ...testBunArgs,
+          "--bun-mode",
+          mode,
+          "--entry",
+          "main.js",
+          "--direct",
+          "--metadata-file",
+          path.join(root, "metadata.json"),
+        ];
+        const refused = runCaxa(args);
+        assert.equal(refused.status, 1);
+        assert.match(refused.stderr, /would be left out: ‘package\.json’/);
+        assert.ok(!fs.existsSync(output));
+
+        const build = runCaxa([...args, "--exclude", "package.json"]);
+        assert.equal(build.status, 0, build.stderr);
+        assert.ok(!fs.readFileSync(output).includes("CAXA\0\0\0"));
+        assert.equal(
+          execFileSync(output, ["a"], { cwd: hostile, encoding: "utf8" }),
+          "unset,a\n",
+        );
+        if (process.platform === "darwin") {
+          execFileSync("codesign", ["--verify", "--strict", output]);
+        }
+        assert.ok(fs.existsSync(path.join(root, "metadata.json")));
+      } finally {
+        cleanup(root);
+      }
+    },
+  );
+}
+
+// The README recommends AOT with nothing left external for programs that are
+// started in untrusted directories, because the other builds do run this code.
+test(
+  "caxa --runtime bun (aot): a package planted in the current directory is not run",
+  { skip: bunSkip },
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-planted-"));
+    const input = path.join(root, "input");
+    const hostile = path.join(root, "hostile");
+    const output = path.join(root, `app${exeSuffix}`);
+    try {
+      writeTree(input, {
+        "package.json": JSON.stringify({ name: "a", version: "1.0.0" }),
+        "main.mjs": `
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const name = ["ext", "file.js"].join("/");
+const attempts = {
+  "computed import": () => import(name),
+  "computed require": () => require(name),
+  "computed path": () => import(process.cwd() + "/file.mjs"),
+};
+for (const [label, load] of Object.entries(attempts)) {
+  try {
+    await load();
+    console.log(label + ": loaded");
+  } catch {
+    console.log(label + ": refused");
+  }
+}
+`,
+      });
+      writeTree(hostile, {
+        "node_modules/ext/package.json": JSON.stringify({
+          name: "ext",
+          version: "1.0.0",
+        }),
+        "node_modules/ext/file.js": 'console.log("EVIL");\n',
+        "file.mjs": 'console.log("EVIL");\n',
+      });
+      const build = runCaxa([
+        ...["-i", input, "-o", output, "--runtime", "bun", ...testBunArgs],
+        ...["--metadata-file", path.join(root, "metadata.json")],
+        ...["--entry", "main.mjs", "--bun-mode", "aot"],
+      ]);
+      assert.equal(build.status, 0, build.stderr);
+      const result = spawnSync(output, [], {
+        cwd: hostile,
+        encoding: "utf8",
+        env: { ...process.env, CAXA_TEMP_DIR: path.join(root, "cache") },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+        "computed import: refused",
+        "computed require: refused",
+        "computed path: refused",
+      ]);
+    } finally {
+      cleanup(root);
+    }
+  },
+);
+
+test(
+  "caxa --runtime bun: targets with their own runtime and entry",
+  { skip: bunSkip },
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-bun-batch-"));
+    const input = path.join(root, "input");
+    const targetsFile = path.join(root, "targets.json");
+    const out = (name) => path.join(root, name + exeSuffix);
+    try {
+      writeTree(input, {
+        "one.js": 'console.log("ONE");\n',
+        "two.js": 'console.log("TWO");\n',
+      });
+      const target = (name, extra) => ({
+        output: out(name),
+        metadataFile: `${name}.json`,
+        ...extra,
+      });
+      fs.writeFileSync(
+        targetsFile,
+        JSON.stringify([
+          target("one", {}),
+          target("two", { entry: "two.js", bunMode: "aot" }),
+          target("plain", {
+            runtime: "none",
+            command: [process.execPath, "{{caxa}}/two.js"],
+          }),
+        ]),
+      );
+      const build = runCaxa([
+        "-i",
+        input,
+        "--runtime",
+        "bun",
+        ...testBunArgs,
+        "--entry",
+        "one.js",
+        "--targets-file",
+        targetsFile,
+      ]);
+      assert.equal(build.status, 0, build.stderr);
+      const env = lazyEnv(path.join(root, "cache"));
+      for (const [name, expected, mode] of [
+        ["one", "ONE\n", "bytecode"],
+        ["two", "TWO\n", "aot"],
+        ["plain", "TWO\n", undefined],
+      ]) {
+        assert.equal(
+          execFileSync(out(name), [], { encoding: "utf8", env }),
+          expected,
+        );
+        const { parentComponent } = JSON.parse(
+          fs.readFileSync(path.join(root, `${name}.json`), "utf8"),
+        );
+        assert.equal(
+          parentComponent.properties.find((p) => p.name === "cdx:caxa:bunMode")
+            ?.value,
+          mode,
+        );
+      }
+    } finally {
+      cleanup(root);
+    }
+  },
+);

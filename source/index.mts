@@ -25,6 +25,8 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { build } from "@cdxgen/cdx-purl";
+import { compileWithBun, findBun, validateBunBuildArgs } from "./bun.mjs";
+import type { BunInfo, BunMode, CompiledBun } from "./bun.mjs";
 
 const archiveSeparator = "\nCAXACAXACAXA\n";
 const trailerMagic = "CAXAIDX1";
@@ -888,19 +890,34 @@ interface LazyMember {
   parts?: FramePart[];
 }
 
-interface TargetOptions {
+// What runs the application: the bundled Node.js, an executable that Bun
+// compiles from the entry point, or whatever the command brings itself.
+export type Runtime = "node" | "bun" | "none";
+
+interface RuntimeOptions {
+  runtime?: Runtime;
+  // `includeNode: false` is the older spelling of `runtime: "none"`.
+  includeNode?: boolean;
+  bunMode?: BunMode;
+  entry?: string;
+  bunBuildArgs?: readonly string[];
+  // Write Bun's executable as the output, with no stub or payload.
+  direct?: boolean;
+}
+
+interface TargetOptions extends RuntimeOptions {
   output: string;
-  command: string[];
+  command?: string[];
   metadataFile?: string;
   force?: boolean;
   identifier?: string;
   uncompressionMessage?: string;
 }
 
-interface CommonBuildOptions {
+interface CommonBuildOptions extends RuntimeOptions {
   input: string;
   exclude?: readonly string[];
-  includeNode?: boolean;
+  bun?: string;
   stub?: string;
   compression?: PayloadCompression;
   payloadFormat?: PayloadFormat;
@@ -926,7 +943,13 @@ interface CliOptions {
   metadataFile: string;
   force: boolean;
   exclude?: readonly string[];
-  includeNode: boolean;
+  includeNode?: boolean;
+  runtime?: Runtime;
+  bun?: string;
+  bunMode?: BunMode;
+  entry?: string;
+  bunBuildArgs?: string[];
+  direct?: boolean;
   stub?: string;
   identifier?: string;
   removeBuildDirectory: boolean;
@@ -1165,13 +1188,13 @@ function isBundledNodePath(reference: string, nodeName: string): boolean {
 async function resolveCommandFiles({
   input,
   commands,
-  includeNode,
+  isProvided,
 }: {
   input: string;
   commands: string[][];
-  includeNode: boolean;
+  // Whether caxa itself adds this path to the app.
+  isProvided: (reference: string) => boolean;
 }): Promise<Set<string>> {
-  const nodeName = path.basename(await fsp.realpath(process.execPath));
   const files = new Set<string>();
 
   // True when `reference` will exist in the app.
@@ -1179,7 +1202,7 @@ async function resolveCommandFiles({
     reference: string,
     position: number,
   ): Promise<boolean> => {
-    if (includeNode && isBundledNodePath(reference, nodeName)) {
+    if (isProvided(reference)) {
       return true;
     }
     // Windows appends `.exe` to a program name, and Node tries these
@@ -1305,6 +1328,8 @@ function createCliHelpText(version: string): string {
       command                                The command to run. Paths must be absolute.
                                              The '{{caxa}}' placeholder is substituted for the extraction directory.
                                              The 'node' executable is available at '{{caxa}}/node_modules/.bin/node'.
+                                             With --runtime bun it defaults to '{{caxa}}/app/main'
+                                             ('{{caxa}}/app/main.exe' on Windows).
 
     Options:
       -i, --input <input>                    [Required] Input directory to package.
@@ -1314,7 +1339,16 @@ function createCliHelpText(version: string): string {
       --metadata-file <path>                 Metadata file name for capturing npm components and dependencies in the bundled binary.
       -F, --no-force                         Don’t overwrite output if it exists.
       -e, --exclude <path...>                Paths to exclude from the build (glob patterns).
-      -N, --no-include-node                  Don’t copy the Node.js executable.
+      --runtime <runtime>                    What runs the application: 'node' (default) bundles Node.js, 'bun' compiles
+                                             --entry with Bun into app/main, 'none' adds no runtime.
+      -N, --no-include-node                  Don’t copy the Node.js executable (the same as --runtime none).
+      --entry <file>                         Entry point to compile with Bun, relative to --input.
+      --bun <path>                           Bun 1.5.0 or later (default: 'bun' on PATH). caxa never downloads it.
+      --bun-mode <mode>                      'bytecode' (default) or 'aot' (experimental in Bun, machine code, no JIT).
+      --bun-build-arg <arg>                  Pass one 'bun build' flag through, as '--flag' or '--flag=value'. Repeatable.
+      --direct                               With --runtime bun, write Bun's executable as the output, with no stub or
+                                             payload. It can be code signed. Takes no command, and fails if the input
+                                             holds files that were not compiled into it.
       --no-strip-node                        Bundle the Node.js executable with its symbol table (by default it is
                                              stripped; on macOS it is then signed ad hoc).
       -s, --stub <path>                      Path to the stub.
@@ -1402,6 +1436,12 @@ const cliOptions = {
   "no-force": { type: "boolean", short: "F" },
   exclude: { type: "string", short: "e", multiple: true },
   "no-include-node": { type: "boolean", short: "N" },
+  runtime: { type: "string" },
+  bun: { type: "string" },
+  "bun-mode": { type: "string" },
+  entry: { type: "string" },
+  "bun-build-arg": { type: "string", multiple: true },
+  direct: { type: "boolean" },
   "no-strip-node": { type: "boolean" },
   stub: { type: "string", short: "s" },
   identifier: { type: "string" },
@@ -1430,6 +1470,12 @@ function normalizeCliOptionArgs(args: string[]): string[] {
 
   for (let index = 0; index < args.length; index += 1) {
     const currentArg = args[index];
+    // Its value is a flag of its own, which parseArgs would not take.
+    if (currentArg === "--bun-build-arg" && index + 1 < args.length) {
+      index += 1;
+      normalized.push(`--bun-build-arg=${args[index]}`);
+      continue;
+    }
     if (
       currentArg !== "--exclude" &&
       currentArg !== "-e" &&
@@ -1493,7 +1539,13 @@ function parseCliArguments(argv: string[]): ParsedCliArguments {
       metadataFile: values["metadata-file"] ?? "binary-metadata.json",
       force: values["no-force"] ? false : true,
       exclude: values.exclude,
-      includeNode: values["no-include-node"] ? false : true,
+      includeNode: values["no-include-node"] ? false : undefined,
+      runtime: values.runtime as Runtime | undefined,
+      bun: values.bun,
+      bunMode: values["bun-mode"] as BunMode | undefined,
+      entry: values.entry,
+      bunBuildArgs: values["bun-build-arg"],
+      direct: values.direct,
       stub: values.stub,
       identifier: values.identifier,
       removeBuildDirectory: values["no-remove-build-directory"] ? false : true,
@@ -2108,43 +2160,82 @@ async function collectFiles(
 // it, skipping directories that are themselves named node_modules. Several
 // versions of one package can be installed side by side, so the name alone
 // does not say which one a dependent gets. A candidate that is a symlink (a
-// pnpm-style layout) resolves through its target.
+// pnpm-style layout) resolves through its target. Directories are relative to
+// the input; the search goes above it for packages Bun compiled from there.
 async function resolveInstalledPackage(
-  input: string,
   inputRealPath: string,
   fromDir: string,
   name: string,
   refsByDir: Map<string, string>,
 ): Promise<string | undefined> {
-  let dir = fromDir;
+  const relativeToInput = (target: string) =>
+    normalizeArchivePath(path.relative(inputRealPath, target));
+  let dir = path.join(inputRealPath, fromDir);
   for (;;) {
-    if (path.posix.basename(dir) !== "node_modules") {
-      const candidate = dir
-        ? `${dir}/node_modules/${name}`
-        : `node_modules/${name}`;
-      const ref = refsByDir.get(candidate);
+    if (path.basename(dir) !== "node_modules") {
+      const candidate = path.join(dir, "node_modules", name);
+      const ref = refsByDir.get(relativeToInput(candidate));
       if (ref) {
         return ref;
       }
-      const target = await fsp
-        .realpath(path.join(input, candidate))
-        .catch(() => undefined);
+      const target = await fsp.realpath(candidate).catch(() => undefined);
       if (target) {
-        const relative = normalizeArchivePath(
-          path.relative(inputRealPath, target),
-        );
-        const linked = refsByDir.get(relative);
+        const linked = refsByDir.get(relativeToInput(target));
         if (linked) {
           return linked;
         }
       }
     }
-    if (dir === "") {
+    const parent = path.dirname(dir);
+    if (parent === dir) {
       return undefined;
     }
-    const parent = path.posix.dirname(dir);
-    dir = parent === "." ? "" : parent;
+    dir = parent;
   }
+}
+
+// The package.json of each package that Bun compiled a module of. These are
+// recorded although their modules are not packed again, and even when the
+// excludes leave the package out of the payload.
+async function compiledPackageManifests(
+  input: string,
+  compiledInputs: readonly string[],
+): Promise<string[]> {
+  const found = new Map<string, boolean>();
+  const isPackage = async (manifest: string) => {
+    let known = found.get(manifest);
+    if (known === undefined) {
+      const pkg = await readJsonFile(path.join(input, manifest)).catch(
+        () => undefined,
+      );
+      known = Boolean(pkg?.name && pkg?.version);
+      found.set(manifest, known);
+    }
+    return known;
+  };
+
+  for (const file of compiledInputs) {
+    let dir = path.posix.dirname(file);
+    // Never past the package's own directory into the node_modules holding it.
+    while (
+      path.posix.basename(dir) !== "node_modules" &&
+      !(
+        path.posix.basename(dir).startsWith("@") &&
+        path.posix.basename(path.posix.dirname(dir)) === "node_modules"
+      )
+    ) {
+      const manifest = path.posix.join(dir, "package.json");
+      if (
+        (await isPackage(manifest)) ||
+        dir === "." ||
+        path.posix.basename(dir) === ".."
+      ) {
+        break;
+      }
+      dir = path.posix.dirname(dir);
+    }
+  }
+  return [...found].filter(([, known]) => known).map(([manifest]) => manifest);
 }
 
 // The directory of the package.json each npm component was read from,
@@ -2155,7 +2246,8 @@ const componentPackageDirs = new WeakMap<Component, string>();
 async function collectMetadata(
   input: string,
   files: string[],
-  includeNode: boolean,
+  runtime?: Component,
+  compiledInputs: readonly string[] = [],
 ): Promise<{
   components: Component[];
   dependencies: DependencyGraphEntry[];
@@ -2168,11 +2260,15 @@ async function collectMetadata(
   > = [];
   const refsByDir = new Map<string, string>();
 
-  if (includeNode) {
-    componentsWithRawDeps.push(getRuntimeInformation());
+  if (runtime) {
+    componentsWithRawDeps.push(runtime);
   }
 
-  for (const file of files) {
+  const manifests = new Set([
+    ...files,
+    ...(await compiledPackageManifests(input, compiledInputs)),
+  ]);
+  for (const file of manifests) {
     if (path.basename(file) !== "package.json") {
       continue;
     }
@@ -2246,7 +2342,6 @@ async function collectMetadata(
     const childRefs: string[] = [];
     for (const depName of component._rawDeps ?? []) {
       const resolvedRef = await resolveInstalledPackage(
-        input,
         inputRealPath,
         component._dir ?? "",
         depName,
@@ -2282,6 +2377,7 @@ async function writeMetadataFile({
   dependencies,
   lazy = [],
   stub,
+  properties = [],
 }: {
   input: string;
   output: string;
@@ -2290,8 +2386,10 @@ async function writeMetadataFile({
   dependencies: DependencyGraphEntry[];
   lazy?: LazyMember[];
   stub?: string;
+  properties?: Array<{ name: string; value: string }>;
 }): Promise<void> {
   let parentComponent: Component = getParentComponent(input, output);
+  parentComponent.properties?.push(...properties);
   if (lazy.length > 0 && stub !== undefined && !(await isWindowsStub(stub))) {
     ({ parentComponent, components } = recordLazyMembers(
       components,
@@ -2690,10 +2788,13 @@ async function createPayloadArchive({
   upxArgs,
   lazy = [],
   stripNode = true,
+  addedRoot,
 }: {
   input: string;
   files: string[];
   destination: string;
+  // A directory caxa filled, whose content joins the app (the Bun executable).
+  addedRoot?: string;
   includeNode: boolean;
   compression: PayloadCompression;
   payloadFormat: PayloadFormat;
@@ -2784,6 +2885,10 @@ async function createPayloadArchive({
     } else {
       archive.file(absPath, { name, stats });
     }
+  }
+
+  if (addedRoot !== undefined) {
+    await appendDirectoryContentsToArchive(archive, addedRoot);
   }
 
   if (includeNode) {
@@ -3016,6 +3121,7 @@ async function buildNativeOutput({
   payloadIndex,
   lazy,
   aligned,
+  properties,
 }: {
   output: string;
   force: boolean;
@@ -3035,6 +3141,7 @@ async function buildNativeOutput({
   payloadIndex: Buffer | null;
   lazy: LazyMember[];
   aligned: AlignedFrame[];
+  properties: PayloadPlan["properties"];
 }): Promise<void> {
   await validateOutput(output, force);
   if (!(await pathExists(stub))) {
@@ -3050,6 +3157,7 @@ async function buildNativeOutput({
     dependencies,
     lazy,
     stub,
+    properties,
   });
 
   await fsp.copyFile(stub, output);
@@ -3315,18 +3423,438 @@ export function getRuntimeInformation() {
   return runtimeInfo;
 }
 
-export async function caxaBatch({
+// What Bun's `process.versions` lists besides the libraries built into it:
+// versions it claims for Node compatibility, ABI numbers, and its own.
+const notBuiltIntoBun = new Set([
+  "bun",
+  "modules",
+  "napi",
+  "node",
+  "openssl",
+  "typescript",
+  "unicode",
+  "v8",
+]);
+
+// The Bun that compiled the executable, with the libraries it says are built
+// in. On macOS ICU and SQLite are the system's, and only the Windows build
+// uses libuv.
+function bunRuntimeInformation(bun: BunInfo): Component {
+  const purl = genericPurl({
+    namespace: "oven-sh",
+    name: "bun",
+    version: bun.version,
+  });
+  const fromSystem = [
+    ...(process.platform === "darwin" ? ["icu", "sqlite"] : []),
+    ...(process.platform === "win32" ? [] : ["uv"]),
+  ];
+  const libraries = Object.entries(bun.versions)
+    .filter(
+      ([name, version]) =>
+        version && !notBuiltIntoBun.has(name) && !fromSystem.includes(name),
+    )
+    .map(([name, version]) => {
+      const libraryPurl = genericPurl({ name, version });
+      return {
+        group: undefined,
+        name,
+        version,
+        description: `Built into Bun ${bun.version}`,
+        type: "library",
+        scope: "required",
+        purl: libraryPurl,
+        "bom-ref": bomRefFor(libraryPurl),
+      };
+    });
+  return {
+    group: undefined,
+    name: "bun",
+    version: bun.version,
+    purl,
+    "bom-ref": bomRefFor(purl),
+    scope: "required",
+    properties: [{ name: "internal:is_executable", value: "true" }],
+    components: libraries,
+  };
+}
+
+// One output's runtime settings, with its own values over the shared ones.
+interface ResolvedRuntime {
+  runtime: Runtime;
+  command: string[];
+  bun?: { mode: BunMode; entry: string; args: readonly string[] };
+  direct: boolean;
+}
+
+const bunExecutableName = () =>
+  process.platform === "win32" ? "main.exe" : "main";
+
+function requestedRuntime({
+  runtime,
+  includeNode,
+}: RuntimeOptions): Runtime | undefined {
+  if (runtime !== undefined && !["node", "bun", "none"].includes(runtime)) {
+    throw new Error(
+      `Unsupported runtime ‘${runtime}’. Expected 'node', 'bun' or 'none'.`,
+    );
+  }
+  if (includeNode === undefined) {
+    return runtime;
+  }
+  if (runtime !== undefined && runtime !== (includeNode ? "node" : "none")) {
+    throw new Error(
+      `--no-include-node (includeNode: false) means --runtime none, so it cannot be used with --runtime ${runtime}.`,
+    );
+  }
+  return includeNode ? "node" : "none";
+}
+
+function resolveRuntime(
+  target: RuntimeOptions & { command?: string[] },
+  shared: RuntimeOptions = {},
+): ResolvedRuntime {
+  const runtime =
+    requestedRuntime(target) ?? requestedRuntime(shared) ?? "node";
+  let command = target.command ?? [];
+  const direct = target.direct ?? shared.direct ?? false;
+
+  if (runtime !== "bun") {
+    if (direct) {
+      throw new Error("‘direct’ needs --runtime bun.");
+    }
+    for (const name of ["bunMode", "entry", "bunBuildArgs"] as const) {
+      if (target[name] !== undefined) {
+        throw new Error(`‘${name}’ needs --runtime bun.`);
+      }
+    }
+    if (command.length === 0) {
+      throw new Error("Missing required argument ‘command’.\n");
+    }
+    return { runtime, command, direct };
+  }
+
+  const mode = target.bunMode ?? shared.bunMode ?? "bytecode";
+  if (mode !== "aot" && mode !== "bytecode") {
+    throw new Error(
+      `Unsupported Bun mode ‘${mode}’. Expected 'aot' or 'bytecode'.`,
+    );
+  }
+  const entry = target.entry ?? shared.entry;
+  if (!entry) {
+    throw new Error("--runtime bun needs --entry, the file to compile.");
+  }
+  const args = target.bunBuildArgs ?? shared.bunBuildArgs ?? [];
+  validateBunBuildArgs(args);
+  if (direct) {
+    if (command.length > 0) {
+      throw new Error(
+        "--direct takes no command: the output is the executable itself.",
+      );
+    }
+  } else if (command.length === 0) {
+    command = [`{{caxa}}/app/${bunExecutableName()}`];
+  }
+  return { runtime, command, bun: { mode, entry, args }, direct };
+}
+
+// Rejects options that only shape a stub or payload, which --direct has not.
+function assertNoPayloadOptions(
+  output: string,
+  options: Record<string, unknown>,
+): void {
+  if (output.endsWith(".sh") || output.endsWith(".app")) {
+    throw new Error(`--direct cannot write ‘${output}’, only an executable.`);
+  }
+  for (const [name, value] of Object.entries(options)) {
+    const given = Array.isArray(value) ? value.length > 0 : Boolean(value);
+    if (given) {
+      throw new Error(
+        `‘${name}’ cannot be used with --direct, which writes no stub or payload.`,
+      );
+    }
+  }
+}
+
+async function writeDirectOutput({
   input,
-  targets,
-  exclude = defaultExcludes,
-  includeNode = true,
-  stub = url.fileURLToPath(
+  output,
+  force,
+  metadataFile,
+  plan,
+}: {
+  input: string;
+  output: string;
+  force: boolean;
+  metadataFile: string;
+  plan: PayloadPlan;
+}): Promise<void> {
+  await validateOutput(output, force);
+  await writeMetadataFile({
+    input,
+    output,
+    metadataFile,
+    components: plan.components,
+    dependencies: plan.dependencies,
+    properties: plan.properties,
+  });
+  // A plain copy keeps the signature Bun wrote.
+  await fsp.copyFile(plan.compiled!.executable, output);
+  await fsp.chmod(output, 0o755);
+}
+
+// Bun compiles for the machine it runs on, so a stub for another platform
+// would get an executable it cannot run.
+async function assertStubForHost(stub: string): Promise<void> {
+  const handle = await fsp.open(stub, "r").catch(() => undefined);
+  if (!handle) {
+    return; // Reported as a missing stub when the output is written.
+  }
+  const head = Buffer.alloc(4);
+  try {
+    await handle.read(head, 0, head.length, 0);
+  } finally {
+    await handle.close();
+  }
+  const magic = head.readUInt32BE(0);
+  const platformOfStub =
+    head[0] === 0x4d && head[1] === 0x5a
+      ? "win32"
+      : magic === 0x7f454c46
+        ? "linux"
+        : [0xcffaedfe, 0xfeedfacf, 0xcafebabe].includes(magic)
+          ? "darwin"
+          : undefined;
+  if (platformOfStub && platformOfStub !== process.platform) {
+    throw new Error(
+      `--runtime bun cannot cross-compile: the stub ‘${stub}’ is for ${platformOfStub}, and Bun builds for ${process.platform}.`,
+    );
+  }
+}
+
+const compiledSource = /\.[cm]?[jt]sx?$/;
+
+// The directory of the installed package a file under node_modules belongs to.
+function packageDirectoryOf(file: string): string | undefined {
+  const segments = file.split("/");
+  const index = segments.lastIndexOf("node_modules");
+  if (index === -1) {
+    return undefined;
+  }
+  const length = segments[index + 1]?.startsWith("@") ? 3 : 2;
+  return segments.length > index + length
+    ? segments.slice(0, index + length).join("/")
+    : undefined;
+}
+
+// The dependency modules Bun compiled, which must not be packed a second time.
+// Everything else stays: data, native files and the application's own sources,
+// which it may still read or spawn. A package in the payload with nothing
+// compiled (one left external, say) loads from disk, and so do the packages it
+// depends on, so their files stay even when Bun compiled them too.
+async function filesNotToPackAgain(
+  input: string,
+  files: readonly string[],
+  compiledInputs: readonly string[],
+): Promise<Set<string>> {
+  const compiled = new Set(
+    compiledInputs.filter(
+      (file) => compiledSource.test(file) && packageDirectoryOf(file),
+    ),
+  );
+  const compiledPackages = new Set([...compiled].map(packageDirectoryOf));
+  const installed = new Map<string, string>();
+  for (const file of files) {
+    const directory = packageDirectoryOf(file);
+    if (directory !== undefined) {
+      installed.set(directory, directory);
+    }
+  }
+
+  const inputRealPath = await fsp.realpath(input);
+  const fromDisk = new Set(
+    [...installed.keys()].filter(
+      (directory) => !compiledPackages.has(directory),
+    ),
+  );
+  // A Set yields the members added while it is being walked.
+  for (const directory of fromDisk) {
+    const manifest = await readJsonFile(
+      path.join(input, directory, "package.json"),
+    ).catch(() => undefined);
+    const names = Object.keys({
+      ...manifest?.dependencies,
+      ...manifest?.optionalDependencies,
+      ...manifest?.peerDependencies,
+    });
+    for (const name of names) {
+      const dependency = await resolveInstalledPackage(
+        inputRealPath,
+        directory,
+        name,
+        installed,
+      );
+      if (dependency !== undefined) {
+        fromDisk.add(dependency);
+      }
+    }
+  }
+
+  return new Set(
+    [...compiled].filter((file) => !fromDisk.has(packageDirectoryOf(file)!)),
+  );
+}
+
+// What goes into one payload: the input files, and for Bun the executable
+// compiled from the entry point.
+interface PayloadPlan {
+  commandFiles: Set<string>;
+  files: string[];
+  components: Component[];
+  dependencies: DependencyGraphEntry[];
+  // Added to the parent component of the metadata file.
+  properties: Array<{ name: string; value: string }>;
+  compiled?: CompiledBun;
+}
+
+async function planPayload({
+  input,
+  exclude,
+  commands,
+  runtime,
+  bun,
+  directName,
+}: {
+  input: string;
+  exclude: readonly string[];
+  commands: string[][];
+  runtime: Runtime;
+  bun?: ResolvedRuntime["bun"] & { info: BunInfo };
+  // Set for --direct: the output's file name.
+  directName?: string;
+}): Promise<PayloadPlan> {
+  const nodeName = path.basename(await fsp.realpath(process.execPath));
+  const commandFiles = await resolveCommandFiles({
+    input,
+    commands,
+    isProvided: (reference) => {
+      if (runtime === "node") {
+        return isBundledNodePath(reference, nodeName);
+      }
+      const normalized = path.posix.normalize(reference);
+      return (
+        runtime === "bun" &&
+        [
+          "app",
+          `app/${bunExecutableName()}`,
+          // Windows appends the `.exe`.
+          ...(process.platform === "win32" ? ["app/main"] : []),
+        ].includes(normalized)
+      );
+    },
+  });
+
+  const compiled = bun
+    ? await compileWithBun({
+        bun: bun.info,
+        input,
+        entry: bun.entry,
+        mode: bun.mode,
+        args: bun.args,
+        name: directName ?? bunExecutableName(),
+      })
+    : undefined;
+  try {
+    let files = await collectFiles(input, exclude, commandFiles);
+    if (compiled && directName !== undefined) {
+      const compiledFiles = new Set(compiled.inputs);
+      const left = files.filter((file) => !compiledFiles.has(file));
+      if (left.length > 0) {
+        const shown = left.slice(0, 10).map((file) => `‘${file}’`);
+        throw new Error(
+          `--direct writes only the executable, so ${left.length} input files would be left out: ${shown.join(", ")}${left.length > shown.length ? ", …" : ""}. Exclude them with --exclude, or build without --direct.`,
+        );
+      }
+      files = [];
+    } else if (compiled) {
+      const taken = files.find((file) =>
+        ["app", `app/${bunExecutableName()}`].includes(file),
+      );
+      if (taken) {
+        throw new Error(
+          `‘${taken}’ in the input directory is where --runtime bun puts the executable; rename or exclude it.`,
+        );
+      }
+      const omitted = await filesNotToPackAgain(input, files, compiled.inputs);
+      const before = files.length;
+      files = files.filter(
+        (file) => !omitted.has(file) || commandFiles.has(file),
+      );
+      if (before > files.length) {
+        console.log(
+          `caxa: ${before - files.length} dependency modules are compiled into the executable and not packed again.`,
+        );
+      }
+      await fsp.chmod(compiled.executable, 0o755);
+      await setDeterministicFileTimes(compiled.executable);
+    }
+    const { components, dependencies } = await collectMetadata(
+      input,
+      files,
+      runtime === "node"
+        ? getRuntimeInformation()
+        : bun
+          ? bunRuntimeInformation(bun.info)
+          : undefined,
+      compiled?.inputs,
+    );
+    const properties = bun
+      ? [
+          { name: "cdx:caxa:runtime", value: "bun" },
+          { name: "cdx:caxa:bunMode", value: bun.mode },
+        ]
+      : [];
+    return {
+      commandFiles,
+      files,
+      components,
+      dependencies,
+      properties,
+      compiled,
+    };
+  } catch (error) {
+    await removeCompiled(compiled);
+    throw error;
+  }
+}
+
+async function removeCompiled(compiled: CompiledBun | undefined) {
+  if (compiled) {
+    await removePath(compiled.scratch);
+  }
+}
+
+const hostStub = () =>
+  url.fileURLToPath(
     new URL(
       `../stubs/stub--${process.platform}--${process.arch}`,
       import.meta.url,
     ),
-  ),
-  compression = "zstd",
+  );
+
+export async function caxaBatch({
+  input,
+  targets,
+  exclude = defaultExcludes,
+  includeNode,
+  runtime,
+  bun,
+  bunMode,
+  entry,
+  bunBuildArgs,
+  direct,
+  stub: requestedStub,
+  compression: requestedCompression,
   payloadFormat,
   lazy = [],
   lazyAuto = false,
@@ -3345,98 +3873,187 @@ export async function caxaBatch({
     throw new Error("At least one target must be defined.");
   }
 
-  for (const target of targets) {
+  const stub = requestedStub ?? hostStub();
+  const compression = requestedCompression ?? "zstd";
+  const shared = {
+    includeNode,
+    runtime,
+    bunMode,
+    entry,
+    bunBuildArgs,
+    direct,
+  };
+  const resolved = targets.map((target) => {
     if (target.output.endsWith(".app") || target.output.endsWith(".sh")) {
       throw new Error(
         "Batch builds currently support native stub outputs only (not .app or .sh).",
       );
     }
-    assertCompressionSupported(target.output, compression);
-    resolvePayloadFormat(payloadFormat, target.output);
-  }
-
-  const commandFiles = await resolveCommandFiles({
-    input,
-    commands: targets.map((target) => target.command),
-    includeNode,
+    const resolvedTarget = resolveRuntime(target, shared);
+    if (resolvedTarget.direct) {
+      const { identifier, uncompressionMessage } = target;
+      assertNoPayloadOptions(target.output, {
+        identifier,
+        uncompressionMessage,
+      });
+    } else {
+      assertCompressionSupported(target.output, compression);
+      resolvePayloadFormat(payloadFormat, target.output);
+    }
+    return { target, ...resolvedTarget };
   });
-  const files = await collectFiles(input, exclude, commandFiles);
-  const { components, dependencies } = await collectMetadata(
-    input,
-    files,
-    includeNode,
-  );
-  const batchPayloadFormat = resolvePayloadFormat(
-    payloadFormat,
-    targets[0].output,
-  );
-  const lazyFiles = await selectLazyMembers({
-    input,
-    files,
-    patterns: lazy,
-    framed: isFramedPayload(compression, batchPayloadFormat),
-    output: targets[0].output,
-    auto: lazyAuto,
-    commandFiles,
-  });
-
-  const payloadPath = createPayloadTempPath(
-    path.dirname(targets[0].output),
-    compression,
-  );
-  try {
-    await ensureDir(path.dirname(payloadPath));
-    const {
-      size: payloadSize,
-      index: payloadIndex,
-      lazy: lazyMembers,
-      aligned: alignedFrames,
-      nodeStripped,
-      nodeLibraries,
-    } = await createPayloadArchive({
-      input,
-      files,
-      destination: payloadPath,
-      includeNode,
-      compression,
-      payloadFormat: batchPayloadFormat,
+  // In a mixed batch the shared payload options apply to the other targets.
+  if (resolved.every((item) => item.direct)) {
+    assertNoPayloadOptions(targets[0].output, {
+      stub: requestedStub,
+      compression: requestedCompression,
+      payloadFormat,
+      lazy,
+      lazyAuto,
       upx,
       upxArgs,
-      lazy: lazyFiles,
-      stripNode,
     });
-    recordNodeBundle(components, {
-      stripped: nodeStripped,
-      libraries: nodeLibraries,
-    });
+  }
 
-    const contentAddressedIdentifier =
-      await createContentAddressedIdentifier(payloadPath);
+  // Targets with the same runtime share one payload. Each Bun target compiles
+  // its own entry, so it has a payload of its own.
+  const groups = new Map<string | number, typeof resolved>();
+  resolved.forEach((item, index) => {
+    const key = item.runtime === "bun" ? index : item.runtime;
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  });
 
-    for (const target of targets) {
-      await buildNativeOutput({
-        output: target.output,
-        force: target.force ?? force,
-        metadataFile: target.metadataFile ?? "binary-metadata.json",
-        identifier: target.identifier ?? contentAddressedIdentifier,
-        command: target.command,
-        uncompressionMessage: target.uncompressionMessage,
-        compression,
+  let bunInfo: BunInfo | undefined;
+  if (resolved.some((item) => item.runtime === "bun")) {
+    if (resolved.some((item) => item.runtime === "bun" && !item.direct)) {
+      await assertStubForHost(stub);
+    }
+    bunInfo = await findBun(bun);
+  } else if ([bun, bunMode, entry, bunBuildArgs].some((v) => v !== undefined)) {
+    throw new Error("The Bun options need a target with --runtime bun.");
+  }
+
+  // Everything that can fail on the input is done before any output is written.
+  const plans: Array<PayloadPlan & { lazyFiles: string[] }> = [];
+  try {
+    for (const group of groups.values()) {
+      const [{ runtime, bun: bunBuild, target, direct }] = group;
+      const plan = await planPayload({
         input,
-        components,
-        dependencies,
-        stub,
-        upx,
-        upxArgs,
-        payloadPath,
-        payloadSize,
-        payloadIndex,
-        lazy: lazyMembers,
-        aligned: alignedFrames,
+        exclude,
+        commands: group.map((item) => item.command),
+        runtime,
+        bun: bunBuild && { ...bunBuild, info: bunInfo! },
+        directName: direct ? path.basename(target.output) : undefined,
+      });
+      plans.push({ ...plan, lazyFiles: [] });
+      plans[plans.length - 1].lazyFiles = await selectLazyMembers({
+        input,
+        files: plan.files,
+        patterns: lazy,
+        framed:
+          !direct &&
+          isFramedPayload(
+            compression,
+            resolvePayloadFormat(payloadFormat, target.output),
+          ),
+        output: target.output,
+        auto: lazyAuto,
+        commandFiles: plan.commandFiles,
       });
     }
+
+    let index = 0;
+    for (const group of groups.values()) {
+      const {
+        files,
+        components,
+        dependencies,
+        properties,
+        compiled,
+        lazyFiles,
+      } = plans[index];
+      const plan = plans[index];
+      index += 1;
+      if (group[0].direct) {
+        const [{ target }] = group;
+        await writeDirectOutput({
+          input,
+          output: target.output,
+          force: target.force ?? force,
+          metadataFile: target.metadataFile ?? "binary-metadata.json",
+          plan,
+        });
+        continue;
+      }
+      const includeNode = group[0].runtime === "node";
+      const output = group[0].target.output;
+      const batchPayloadFormat = resolvePayloadFormat(payloadFormat, output);
+      const payloadPath = createPayloadTempPath(
+        path.dirname(output),
+        compression,
+      );
+      try {
+        await ensureDir(path.dirname(payloadPath));
+        const {
+          size: payloadSize,
+          index: payloadIndex,
+          lazy: lazyMembers,
+          aligned: alignedFrames,
+          nodeStripped,
+          nodeLibraries,
+        } = await createPayloadArchive({
+          input,
+          files,
+          destination: payloadPath,
+          includeNode,
+          compression,
+          payloadFormat: batchPayloadFormat,
+          upx,
+          upxArgs,
+          lazy: lazyFiles,
+          stripNode,
+          addedRoot: compiled?.root,
+        });
+        recordNodeBundle(components, {
+          stripped: nodeStripped,
+          libraries: nodeLibraries,
+        });
+
+        const contentAddressedIdentifier =
+          await createContentAddressedIdentifier(payloadPath);
+
+        for (const { target, command } of group) {
+          await buildNativeOutput({
+            output: target.output,
+            force: target.force ?? force,
+            metadataFile: target.metadataFile ?? "binary-metadata.json",
+            identifier: target.identifier ?? contentAddressedIdentifier,
+            command,
+            uncompressionMessage: target.uncompressionMessage,
+            compression,
+            input,
+            components,
+            dependencies,
+            stub,
+            upx,
+            upxArgs,
+            payloadPath,
+            payloadSize,
+            payloadIndex,
+            lazy: lazyMembers,
+            aligned: alignedFrames,
+            properties,
+          });
+        }
+      } finally {
+        await removePath(payloadPath);
+      }
+    }
   } finally {
-    await removePath(payloadPath);
+    for (const plan of plans) {
+      await removeCompiled(plan.compiled);
+    }
   }
 }
 
@@ -3444,19 +4061,20 @@ export default async function caxa({
   input,
   output,
   metadataFile = "binary-metadata.json",
-  command,
+  command: requestedCommand,
   force = true,
   exclude = defaultExcludes,
-  includeNode = true,
-  stub = url.fileURLToPath(
-    new URL(
-      `../stubs/stub--${process.platform}--${process.arch}`,
-      import.meta.url,
-    ),
-  ),
+  includeNode: requestedIncludeNode,
+  runtime,
+  bun,
+  bunMode,
+  entry,
+  bunBuildArgs,
+  direct,
+  stub: requestedStub,
   identifier,
   uncompressionMessage,
-  compression = resolveCompressionForOutput(output),
+  compression: requestedCompression,
   payloadFormat,
   lazy = [],
   lazyAuto = false,
@@ -3467,11 +4085,17 @@ export default async function caxa({
   input: string;
   output: string;
   metadataFile?: string;
-  command: string[];
+  command?: string[];
   force?: boolean;
   exclude?: readonly string[];
   filter?: unknown;
   includeNode?: boolean;
+  runtime?: Runtime;
+  bun?: string;
+  bunMode?: BunMode;
+  entry?: string;
+  bunBuildArgs?: readonly string[];
+  direct?: boolean;
   stub?: string;
   identifier?: string;
   removeBuildDirectory?: boolean;
@@ -3488,60 +4112,106 @@ export default async function caxa({
     throw new Error(`Input isn’t a directory: ‘${input}’.`);
 
   if (!exclude) exclude = defaultExcludes;
-  const commandFiles = await resolveCommandFiles({
-    input,
-    commands: [command],
-    includeNode,
+  const resolved = resolveRuntime({
+    command: requestedCommand,
+    runtime,
+    includeNode: requestedIncludeNode,
+    bunMode,
+    entry,
+    bunBuildArgs,
+    direct,
   });
-  const files = await collectFiles(input, exclude, commandFiles);
-  const { components, dependencies } = await collectMetadata(
-    input,
-    files,
-    includeNode,
-  );
-
+  const { command } = resolved;
+  const stub = requestedStub ?? hostStub();
+  const compression =
+    requestedCompression ?? resolveCompressionForOutput(output);
+  const includeNode = resolved.runtime === "node";
+  if (resolved.runtime !== "bun" && bun !== undefined) {
+    throw new Error("‘bun’ needs --runtime bun.");
+  }
+  if (resolved.direct) {
+    assertNoPayloadOptions(output, {
+      stub: requestedStub,
+      compression: requestedCompression,
+      payloadFormat,
+      identifier,
+      uncompressionMessage,
+      lazy,
+      lazyAuto,
+      upx,
+      upxArgs,
+    });
+  }
   assertCompressionSupported(output, compression);
   // Fails early when v2 is requested for .app or .sh outputs.
   const payloadFormatForOutput = resolvePayloadFormat(payloadFormat, output);
-  // .app and .sh outputs use v1, so --lazy fails here for them too.
-  const lazyFiles = await selectLazyMembers({
+  let bunInfo: BunInfo | undefined;
+  if (resolved.bun) {
+    if (!resolved.direct && !/\.(app|sh)$/.test(output)) {
+      await assertStubForHost(stub);
+    }
+    bunInfo = await findBun(bun);
+  }
+
+  const plan = await planPayload({
     input,
-    files,
-    patterns: lazy,
-    framed:
-      !output.endsWith(".app") &&
-      !output.endsWith(".sh") &&
-      isFramedPayload(compression, payloadFormatForOutput),
-    output,
-    auto: lazyAuto,
-    commandFiles,
+    exclude,
+    commands: [command],
+    runtime: resolved.runtime,
+    bun: resolved.bun && { ...resolved.bun, info: bunInfo! },
+    directName: resolved.direct ? path.basename(output) : undefined,
   });
+  const {
+    commandFiles,
+    files,
+    components,
+    dependencies,
+    properties,
+    compiled,
+  } = plan;
+  try {
+    // .app and .sh outputs use v1, so --lazy fails here for them too.
+    const lazyFiles = await selectLazyMembers({
+      input,
+      files,
+      patterns: lazy,
+      framed:
+        !resolved.direct &&
+        !output.endsWith(".app") &&
+        !output.endsWith(".sh") &&
+        isFramedPayload(compression, payloadFormatForOutput),
+      output,
+      auto: lazyAuto,
+      commandFiles,
+    });
 
-  if (output.endsWith(".app")) {
-    await validateOutput(output, force);
+    if (resolved.direct) {
+      await writeDirectOutput({ input, output, force, metadataFile, plan });
+    } else if (output.endsWith(".app")) {
+      await validateOutput(output, force);
 
-    if (process.platform !== "darwin")
-      throw new Error(
-        "macOS Application Bundles (.app) are supported in macOS only.",
-      );
+      if (process.platform !== "darwin")
+        throw new Error(
+          "macOS Application Bundles (.app) are supported in macOS only.",
+        );
 
-    await ensureDir(path.join(output, "Contents", "MacOS"));
-    await ensureDir(path.join(output, "Contents", "Resources"));
+      await ensureDir(path.join(output, "Contents", "MacOS"));
+      await ensureDir(path.join(output, "Contents", "Resources"));
 
-    const name = path.basename(output, ".app");
+      const name = path.basename(output, ".app");
 
-    await fsp.writeFile(
-      path.join(output, "Contents", "MacOS", name),
-      stripIndent`
+      await fsp.writeFile(
+        path.join(output, "Contents", "MacOS", name),
+        stripIndent`
         #!/usr/bin/env sh
         open "$(dirname "$0")/../Resources/${name}"
       ` + "\n",
-      { mode: 0o755 },
-    );
+        { mode: 0o755 },
+      );
 
-    await fsp.writeFile(
-      path.join(output, "Contents", "Resources", name),
-      stripIndent`
+      await fsp.writeFile(
+        path.join(output, "Contents", "Resources", name),
+        stripIndent`
         #!/usr/bin/env sh
         export CAXA_APP_DIR="$(CDPATH= cd -- "$(dirname "$0")/application" && pwd -P)"
         ${command
@@ -3551,79 +4221,85 @@ export default async function caxa({
           )
           .join(" ")}
       ` + "\n",
-      { mode: 0o755 },
-    );
+        { mode: 0o755 },
+      );
 
-    const appDest = path.join(output, "Contents", "Resources", "application");
-    await ensureDir(appDest);
+      const appDest = path.join(output, "Contents", "Resources", "application");
+      await ensureDir(appDest);
 
-    for (const file of files) {
-      const src = path.join(input, file);
-      const dest = path.join(appDest, file);
-      await copyEntry(src, dest);
-    }
-
-    if (includeNode) {
-      const bundle = await preparePortableNodeBundle({
-        stagingParent: path.dirname(output),
-        upx,
-        upxArgs,
-        strip: stripNode,
-      });
-      try {
-        await copyDirectoryContents(bundle.root, appDest);
-      } finally {
-        await removePath(bundle.root);
+      for (const file of files) {
+        const src = path.join(input, file);
+        const dest = path.join(appDest, file);
+        await copyEntry(src, dest);
       }
-      recordNodeBundle(components, bundle);
-    }
-    // Written last: it records whether the bundled Node was stripped.
-    await writeMetadataFile({
-      input,
-      output,
-      metadataFile,
-      components,
-      dependencies,
-    });
-  } else if (output.endsWith(".sh")) {
-    await validateOutput(output, force);
+      if (compiled) {
+        await copyDirectoryContents(compiled.root, appDest);
+      }
 
-    if (process.platform === "win32")
-      throw new Error("The Shell Stub (.sh) isn’t supported in Windows.");
-
-    const payloadPath = createPayloadTempPath(
-      path.dirname(output),
-      compression,
-    );
-    try {
-      const { nodeStripped, nodeLibraries } = await createPayloadArchive({
-        input,
-        files,
-        destination: payloadPath,
-        includeNode,
-        compression,
-        payloadFormat: payloadFormatForOutput,
-        upx,
-        upxArgs,
-        stripNode,
-      });
-      recordNodeBundle(components, {
-        stripped: nodeStripped,
-        libraries: nodeLibraries,
-      });
+      if (includeNode) {
+        const bundle = await preparePortableNodeBundle({
+          stagingParent: path.dirname(output),
+          upx,
+          upxArgs,
+          strip: stripNode,
+        });
+        try {
+          await copyDirectoryContents(bundle.root, appDest);
+        } finally {
+          await removePath(bundle.root);
+        }
+        recordNodeBundle(components, bundle);
+      }
+      // Written last: it records whether the bundled Node was stripped.
       await writeMetadataFile({
         input,
         output,
         metadataFile,
         components,
         dependencies,
+        properties,
       });
-      if (!identifier) {
-        identifier = await createContentAddressedIdentifier(payloadPath);
-      }
+    } else if (output.endsWith(".sh")) {
+      await validateOutput(output, force);
 
-      let shellStub =
-        stripIndent`
+      if (process.platform === "win32")
+        throw new Error("The Shell Stub (.sh) isn’t supported in Windows.");
+
+      const payloadPath = createPayloadTempPath(
+        path.dirname(output),
+        compression,
+      );
+      try {
+        const { nodeStripped, nodeLibraries } = await createPayloadArchive({
+          input,
+          files,
+          destination: payloadPath,
+          includeNode,
+          compression,
+          payloadFormat: payloadFormatForOutput,
+          upx,
+          upxArgs,
+          stripNode,
+          addedRoot: compiled?.root,
+        });
+        recordNodeBundle(components, {
+          stripped: nodeStripped,
+          libraries: nodeLibraries,
+        });
+        await writeMetadataFile({
+          input,
+          output,
+          metadataFile,
+          components,
+          dependencies,
+          properties,
+        });
+        if (!identifier) {
+          identifier = await createContentAddressedIdentifier(payloadPath);
+        }
+
+        let shellStub =
+          stripIndent`
         #!/usr/bin/env sh
         export CAXA_TMP="$(dirname $(mktemp))/caxa"
         export CAXA_ID="${identifier}"
@@ -3647,70 +4323,75 @@ export default async function caxa({
           .join(" ")} "$@"
       ` + "\n";
 
-      shellStub = shellStub.replace(
-        "{{lines}}",
-        String(shellStub.split("\n").length),
-      );
-      await fsp.writeFile(output, shellStub, { mode: 0o755 });
-      await appendFile(payloadPath, output);
-    } finally {
-      await removePath(payloadPath);
-    }
-  } else {
-    const payloadPath = createPayloadTempPath(
-      path.dirname(output),
-      compression,
-    );
-    try {
-      const {
-        size: payloadSize,
-        index: payloadIndex,
-        lazy: lazyMembers,
-        aligned: alignedFrames,
-        nodeStripped,
-        nodeLibraries,
-      } = await createPayloadArchive({
-        input,
-        files,
-        destination: payloadPath,
-        includeNode,
-        compression,
-        payloadFormat: payloadFormatForOutput,
-        upx,
-        upxArgs,
-        lazy: lazyFiles,
-        stripNode,
-      });
-      recordNodeBundle(components, {
-        stripped: nodeStripped,
-        libraries: nodeLibraries,
-      });
-      if (!identifier) {
-        identifier = await createContentAddressedIdentifier(payloadPath);
+        shellStub = shellStub.replace(
+          "{{lines}}",
+          String(shellStub.split("\n").length),
+        );
+        await fsp.writeFile(output, shellStub, { mode: 0o755 });
+        await appendFile(payloadPath, output);
+      } finally {
+        await removePath(payloadPath);
       }
-      await buildNativeOutput({
-        output,
-        force,
-        metadataFile,
-        identifier,
-        command,
-        uncompressionMessage,
+    } else {
+      const payloadPath = createPayloadTempPath(
+        path.dirname(output),
         compression,
-        input,
-        components,
-        dependencies,
-        stub,
-        upx,
-        upxArgs,
-        payloadPath,
-        payloadSize,
-        payloadIndex,
-        lazy: lazyMembers,
-        aligned: alignedFrames,
-      });
-    } finally {
-      await removePath(payloadPath);
+      );
+      try {
+        const {
+          size: payloadSize,
+          index: payloadIndex,
+          lazy: lazyMembers,
+          aligned: alignedFrames,
+          nodeStripped,
+          nodeLibraries,
+        } = await createPayloadArchive({
+          input,
+          files,
+          destination: payloadPath,
+          includeNode,
+          compression,
+          payloadFormat: payloadFormatForOutput,
+          upx,
+          upxArgs,
+          lazy: lazyFiles,
+          stripNode,
+          addedRoot: compiled?.root,
+        });
+        recordNodeBundle(components, {
+          stripped: nodeStripped,
+          libraries: nodeLibraries,
+        });
+        if (!identifier) {
+          identifier = await createContentAddressedIdentifier(payloadPath);
+        }
+        await buildNativeOutput({
+          output,
+          force,
+          metadataFile,
+          identifier,
+          command,
+          uncompressionMessage,
+          compression,
+          input,
+          components,
+          dependencies,
+          stub,
+          upx,
+          upxArgs,
+          payloadPath,
+          payloadSize,
+          payloadIndex,
+          lazy: lazyMembers,
+          aligned: alignedFrames,
+          properties,
+        });
+      } finally {
+        await removePath(payloadPath);
+      }
     }
+  } finally {
+    await removeCompiled(compiled);
   }
 }
 
@@ -3758,6 +4439,12 @@ if (
         input: parsedArguments.options.input,
         exclude: parsedArguments.options.exclude,
         includeNode: parsedArguments.options.includeNode,
+        runtime: parsedArguments.options.runtime,
+        bun: parsedArguments.options.bun,
+        bunMode: parsedArguments.options.bunMode,
+        entry: parsedArguments.options.entry,
+        bunBuildArgs: parsedArguments.options.bunBuildArgs,
+        direct: parsedArguments.options.direct,
         stub: parsedArguments.options.stub,
         compression: parsedArguments.options.compression,
         payloadFormat: parsedArguments.options.payloadFormat,
@@ -3775,10 +4462,6 @@ if (
     if (!parsedArguments.options.output) {
       throw new Error("Missing required option ‘--output’.\n");
     }
-    if (parsedArguments.command.length === 0) {
-      throw new Error("Missing required argument ‘command’.\n");
-    }
-
     await caxa({
       ...parsedArguments.options,
       input: parsedArguments.options.input,
