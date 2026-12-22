@@ -3977,7 +3977,27 @@ console.log(JSON.stringify({
         }
         const bun = components.find((component) => component.name === "bun");
         assert.match(bun.purl, /^pkg:generic\/oven-sh\/bun@/);
-        assert.ok(bun.components.some((c) => c.name === "webkit"));
+        const libraries = bun.components.map((c) => c.name).sort();
+        // Bun reports these versions, but its own code replaces the libraries.
+        for (const name of ["ares", "llhttp", "mimalloc", "uv", "zlib"]) {
+          assert.ok(!libraries.includes(name), `${name} is not linked`);
+        }
+        if (bun.version === "1.5.0") {
+          assert.deepEqual(libraries, [
+            "boringssl",
+            "highway",
+            ...(process.platform === "darwin" ? [] : ["icu"]),
+            "lolhtml",
+            "lsqpack",
+            "lsquic",
+            "rust-argon2",
+            ...(process.platform === "darwin" ? [] : ["sqlite"]),
+            "tinycc",
+            "usockets",
+            "uwebsockets",
+            "webkit",
+          ]);
+        }
         assert.ok(!components.some((c) => c.name === "node"));
       } finally {
         cleanup(root);
@@ -4167,3 +4187,31 @@ test(
     }
   },
 );
+
+test("the npm package holds no build cache or tool of the release job", () => {
+  // The caches exist when the release job packs; here they may not.
+  const cache = path.resolve(".zig-cache", "e2e-package-test");
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, "libc.a"), "");
+  try {
+    const result = spawnSync("npm pack --dry-run --ignore-scripts --json", {
+      encoding: "utf8",
+      shell: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const files = Object.values(JSON.parse(result.stdout))[0].files.map(
+      (file) => file.path,
+    );
+    assert.ok(files.includes("build/index.mjs"));
+    assert.ok(files.includes("stubs/src/main.rs"));
+    const allowed =
+      /^(?:build|source|stubs)\/|^(?:AI-DECLARATION|README|SECURITY)\.md$|^LICENSE$|^package\.json$|^tsconfig\.json$/;
+    assert.deepEqual(
+      files.filter((file) => !allowed.test(file)),
+      [],
+    );
+    assert.ok(!files.some((file) => file.startsWith("stubs/target/")));
+  } finally {
+    fs.rmSync(cache, { recursive: true, force: true });
+  }
+});

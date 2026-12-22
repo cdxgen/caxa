@@ -1,6 +1,6 @@
 {
   "name": "@cdxgen/caxa",
-  "version": "5.0.0",
+  "version": "5.0.1",
   "description": "Package Node.js applications into executable binaries",
   "author": "Team AppThreat <cloud@appthreat.com>",
   "homepage": "https://github.com/cdxgen/caxa",
@@ -14,6 +14,19 @@
     "packing",
     "deployment",
     "binary"
+  ],
+  "files": [
+    "build/",
+    "source/",
+    "stubs/.cargo/",
+    "stubs/Cargo.lock",
+    "stubs/Cargo.toml",
+    "stubs/rustfmt.toml",
+    "stubs/src/",
+    "stubs/stub--*",
+    "AI-DECLARATION.md",
+    "SECURITY.md",
+    "tsconfig.json"
   ],
   "exports": "./build/index.mjs",
   "types": "./build/index.d.mts",

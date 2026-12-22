@@ -277,7 +277,7 @@ $ npx caxa --input . --output my-app --runtime bun --entry src/cli.js --exclude 
 
 **Without a stub (`--direct`).** When the application is only its executable, `--direct` writes Bun's output as the final file. There is no extraction, and because nothing is appended to it, the file can be code signed. The build fails if `--input` holds files that were not compiled and are not excluded (usually at least `package.json`), so that nothing is left behind unnoticed. `--direct` takes no command and none of the stub or payload options, and it cannot write `.sh` or `.app` outputs. `CAXA_APP_DIR` and `CAXA_EXECUTABLE` are not set, since no stub runs.
 
-**Metadata.** The metadata file of a Bun build lists the compiled packages along with the packaged ones, the Bun that compiled them with the libraries it reports as built in, and `cdx:caxa:runtime` and `cdx:caxa:bunMode` on the parent component. It holds no Node.js component and no build arguments.
+**Metadata.** The metadata file of a Bun build lists the compiled packages along with the packaged ones, the Bun that compiled them with the libraries linked into it, and `cdx:caxa:runtime` and `cdx:caxa:bunMode` on the parent component. It holds no Node.js component and no build arguments. Bun reports versions for libraries that its own code replaces, such as zlib and c-ares; those are left out. It does not report every library it links, so caxa adds the missing ones for the Bun releases it knows (1.5.0).
 
 In batch mode each target may set its own `runtime`, `entry`, `bunMode`, `bunBuildArgs` and `direct`. Targets that share a runtime share one payload, and each Bun target has its own.
 

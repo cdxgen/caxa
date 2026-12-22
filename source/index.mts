@@ -3505,33 +3505,53 @@ export function getRuntimeInformation() {
   return runtimeInfo;
 }
 
-// What Bun's `process.versions` lists besides the libraries built into it:
-// versions it claims for Node compatibility, ABI numbers, and its own.
+// What Bun's `process.versions` lists besides the libraries linked into it: its
+// own version, ABI numbers, versions it claims for Node compatibility, the
+// libraries its own code replaces (Bun's BunProcess.cpp and LICENSE.md mark
+// them "not linked"), and the Zig commit it was ported from.
 const notBuiltIntoBun = new Set([
+  "ares",
   "bun",
+  "llhttp",
+  "mimalloc",
   "modules",
   "napi",
   "node",
   "openssl",
   "typescript",
   "unicode",
+  "uv",
   "v8",
+  "zig",
+  "zlib",
+  "zstd",
 ]);
 
-// The Bun that compiled the executable, with the libraries it says are built
-// in. On macOS ICU and SQLite are the system's, and only the Windows build
-// uses libuv.
+// Libraries linked into a Bun release that its `process.versions` leaves out,
+// from scripts/build/deps/ of that release. A release without an entry gets
+// only what it reports.
+const unreportedBunLibraries: Record<string, Record<string, string>> = {
+  "1.5.0": {
+    highway: "2607d3b5b0113992fe84d3848859eae13b3b52c1",
+    lsqpack: "91567706c41c0d97ab8dc576873ecd472d7869fa",
+    lsquic: "f52c00172e04f9b889ab9e28d21e5d1805133cfb",
+    "rust-argon2": "ed81866f163f0c7026aa6fd8388adf37242eb32a",
+  },
+};
+
+// The Bun that compiled the executable, with the libraries linked into it. On
+// macOS ICU and SQLite are the system's.
 function bunRuntimeInformation(bun: BunInfo): Component {
   const purl = genericPurl({
     namespace: "oven-sh",
     name: "bun",
     version: bun.version,
   });
-  const fromSystem = [
-    ...(process.platform === "darwin" ? ["icu", "sqlite"] : []),
-    ...(process.platform === "win32" ? [] : ["uv"]),
-  ];
-  const libraries = Object.entries(bun.versions)
+  const fromSystem = process.platform === "darwin" ? ["icu", "sqlite"] : [];
+  const libraries = Object.entries({
+    ...bun.versions,
+    ...unreportedBunLibraries[bun.version],
+  })
     .filter(
       ([name, version]) =>
         version && !notBuiltIntoBun.has(name) && !fromSystem.includes(name),
