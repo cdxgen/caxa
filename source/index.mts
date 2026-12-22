@@ -2152,43 +2152,82 @@ async function collectFiles(
 // it, skipping directories that are themselves named node_modules. Several
 // versions of one package can be installed side by side, so the name alone
 // does not say which one a dependent gets. A candidate that is a symlink (a
-// pnpm-style layout) resolves through its target.
+// pnpm-style layout) resolves through its target. Directories are relative to
+// the input; the search goes above it for packages Bun compiled from there.
 async function resolveInstalledPackage(
-  input: string,
   inputRealPath: string,
   fromDir: string,
   name: string,
   refsByDir: Map<string, string>,
 ): Promise<string | undefined> {
-  let dir = fromDir;
+  const relativeToInput = (target: string) =>
+    normalizeArchivePath(path.relative(inputRealPath, target));
+  let dir = path.join(inputRealPath, fromDir);
   for (;;) {
-    if (path.posix.basename(dir) !== "node_modules") {
-      const candidate = dir
-        ? `${dir}/node_modules/${name}`
-        : `node_modules/${name}`;
-      const ref = refsByDir.get(candidate);
+    if (path.basename(dir) !== "node_modules") {
+      const candidate = path.join(dir, "node_modules", name);
+      const ref = refsByDir.get(relativeToInput(candidate));
       if (ref) {
         return ref;
       }
-      const target = await fsp
-        .realpath(path.join(input, candidate))
-        .catch(() => undefined);
+      const target = await fsp.realpath(candidate).catch(() => undefined);
       if (target) {
-        const relative = normalizeArchivePath(
-          path.relative(inputRealPath, target),
-        );
-        const linked = refsByDir.get(relative);
+        const linked = refsByDir.get(relativeToInput(target));
         if (linked) {
           return linked;
         }
       }
     }
-    if (dir === "") {
+    const parent = path.dirname(dir);
+    if (parent === dir) {
       return undefined;
     }
-    const parent = path.posix.dirname(dir);
-    dir = parent === "." ? "" : parent;
+    dir = parent;
   }
+}
+
+// The package.json of each package that Bun compiled a module of. These are
+// recorded although their modules are not packed again, and even when the
+// excludes leave the package out of the payload.
+async function compiledPackageManifests(
+  input: string,
+  compiledInputs: readonly string[],
+): Promise<string[]> {
+  const found = new Map<string, boolean>();
+  const isPackage = async (manifest: string) => {
+    let known = found.get(manifest);
+    if (known === undefined) {
+      const pkg = await readJsonFile(path.join(input, manifest)).catch(
+        () => undefined,
+      );
+      known = Boolean(pkg?.name && pkg?.version);
+      found.set(manifest, known);
+    }
+    return known;
+  };
+
+  for (const file of compiledInputs) {
+    let dir = path.posix.dirname(file);
+    // Never past the package's own directory into the node_modules holding it.
+    while (
+      path.posix.basename(dir) !== "node_modules" &&
+      !(
+        path.posix.basename(dir).startsWith("@") &&
+        path.posix.basename(path.posix.dirname(dir)) === "node_modules"
+      )
+    ) {
+      const manifest = path.posix.join(dir, "package.json");
+      if (
+        (await isPackage(manifest)) ||
+        dir === "." ||
+        path.posix.basename(dir) === ".."
+      ) {
+        break;
+      }
+      dir = path.posix.dirname(dir);
+    }
+  }
+  return [...found].filter(([, known]) => known).map(([manifest]) => manifest);
 }
 
 // The directory of the package.json each npm component was read from,
@@ -2199,7 +2238,8 @@ const componentPackageDirs = new WeakMap<Component, string>();
 async function collectMetadata(
   input: string,
   files: string[],
-  includeNode: boolean,
+  runtime?: Component,
+  compiledInputs: readonly string[] = [],
 ): Promise<{
   components: Component[];
   dependencies: DependencyGraphEntry[];
@@ -2212,11 +2252,15 @@ async function collectMetadata(
   > = [];
   const refsByDir = new Map<string, string>();
 
-  if (includeNode) {
-    componentsWithRawDeps.push(getRuntimeInformation());
+  if (runtime) {
+    componentsWithRawDeps.push(runtime);
   }
 
-  for (const file of files) {
+  const manifests = new Set([
+    ...files,
+    ...(await compiledPackageManifests(input, compiledInputs)),
+  ]);
+  for (const file of manifests) {
     if (path.basename(file) !== "package.json") {
       continue;
     }
@@ -2290,7 +2334,6 @@ async function collectMetadata(
     const childRefs: string[] = [];
     for (const depName of component._rawDeps ?? []) {
       const resolvedRef = await resolveInstalledPackage(
-        input,
         inputRealPath,
         component._dir ?? "",
         depName,
@@ -2326,6 +2369,7 @@ async function writeMetadataFile({
   dependencies,
   lazy = [],
   stub,
+  properties = [],
 }: {
   input: string;
   output: string;
@@ -2334,8 +2378,10 @@ async function writeMetadataFile({
   dependencies: DependencyGraphEntry[];
   lazy?: LazyMember[];
   stub?: string;
+  properties?: Array<{ name: string; value: string }>;
 }): Promise<void> {
   let parentComponent: Component = getParentComponent(input, output);
+  parentComponent.properties?.push(...properties);
   if (lazy.length > 0 && stub !== undefined && !(await isWindowsStub(stub))) {
     ({ parentComponent, components } = recordLazyMembers(
       components,
@@ -3067,6 +3113,7 @@ async function buildNativeOutput({
   payloadIndex,
   lazy,
   aligned,
+  properties,
 }: {
   output: string;
   force: boolean;
@@ -3086,6 +3133,7 @@ async function buildNativeOutput({
   payloadIndex: Buffer | null;
   lazy: LazyMember[];
   aligned: AlignedFrame[];
+  properties: PayloadPlan["properties"];
 }): Promise<void> {
   await validateOutput(output, force);
   if (!(await pathExists(stub))) {
@@ -3101,6 +3149,7 @@ async function buildNativeOutput({
     dependencies,
     lazy,
     stub,
+    properties,
   });
 
   await fsp.copyFile(stub, output);
@@ -3366,6 +3415,62 @@ export function getRuntimeInformation() {
   return runtimeInfo;
 }
 
+// What Bun's `process.versions` lists besides the libraries built into it:
+// versions it claims for Node compatibility, ABI numbers, and its own.
+const notBuiltIntoBun = new Set([
+  "bun",
+  "modules",
+  "napi",
+  "node",
+  "openssl",
+  "typescript",
+  "unicode",
+  "v8",
+]);
+
+// The Bun that compiled the executable, with the libraries it says are built
+// in. On macOS ICU and SQLite are the system's, and only the Windows build
+// uses libuv.
+function bunRuntimeInformation(bun: BunInfo): Component {
+  const purl = genericPurl({
+    namespace: "oven-sh",
+    name: "bun",
+    version: bun.version,
+  });
+  const fromSystem = [
+    ...(process.platform === "darwin" ? ["icu", "sqlite"] : []),
+    ...(process.platform === "win32" ? [] : ["uv"]),
+  ];
+  const libraries = Object.entries(bun.versions)
+    .filter(
+      ([name, version]) =>
+        version && !notBuiltIntoBun.has(name) && !fromSystem.includes(name),
+    )
+    .map(([name, version]) => {
+      const libraryPurl = genericPurl({ name, version });
+      return {
+        group: undefined,
+        name,
+        version,
+        description: `Built into Bun ${bun.version}`,
+        type: "library",
+        scope: "required",
+        purl: libraryPurl,
+        "bom-ref": bomRefFor(libraryPurl),
+      };
+    });
+  return {
+    group: undefined,
+    name: "bun",
+    version: bun.version,
+    purl,
+    "bom-ref": bomRefFor(purl),
+    scope: "required",
+    properties: [{ name: "internal:is_executable", value: "true" }],
+    components: libraries,
+  };
+}
+
 // One output's runtime settings, with its own values over the shared ones.
 interface ResolvedRuntime {
   runtime: Runtime;
@@ -3479,6 +3584,8 @@ interface PayloadPlan {
   files: string[];
   components: Component[];
   dependencies: DependencyGraphEntry[];
+  // Added to the parent component of the metadata file.
+  properties: Array<{ name: string; value: string }>;
   compiled?: CompiledBun;
 }
 
@@ -3555,9 +3662,27 @@ async function planPayload({
     const { components, dependencies } = await collectMetadata(
       input,
       files,
-      runtime === "node",
+      runtime === "node"
+        ? getRuntimeInformation()
+        : bun
+          ? bunRuntimeInformation(bun.info)
+          : undefined,
+      compiled?.inputs,
     );
-    return { commandFiles, files, components, dependencies, compiled };
+    const properties = bun
+      ? [
+          { name: "cdx:caxa:runtime", value: "bun" },
+          { name: "cdx:caxa:bunMode", value: bun.mode },
+        ]
+      : [];
+    return {
+      commandFiles,
+      files,
+      components,
+      dependencies,
+      properties,
+      compiled,
+    };
   } catch (error) {
     await removeCompiled(compiled);
     throw error;
@@ -3662,8 +3787,14 @@ export async function caxaBatch({
 
     let index = 0;
     for (const group of groups.values()) {
-      const { files, components, dependencies, compiled, lazyFiles } =
-        plans[index];
+      const {
+        files,
+        components,
+        dependencies,
+        properties,
+        compiled,
+        lazyFiles,
+      } = plans[index];
       index += 1;
       const includeNode = group[0].runtime === "node";
       const output = group[0].target.output;
@@ -3722,6 +3853,7 @@ export async function caxaBatch({
             payloadIndex,
             lazy: lazyMembers,
             aligned: alignedFrames,
+            properties,
           });
         }
       } finally {
@@ -3817,14 +3949,20 @@ export default async function caxa({
     bunInfo = await findBun(bun);
   }
 
-  const { commandFiles, files, components, dependencies, compiled } =
-    await planPayload({
-      input,
-      exclude,
-      commands: [command],
-      runtime: resolved.runtime,
-      bun: resolved.bun && { ...resolved.bun, info: bunInfo! },
-    });
+  const {
+    commandFiles,
+    files,
+    components,
+    dependencies,
+    properties,
+    compiled,
+  } = await planPayload({
+    input,
+    exclude,
+    commands: [command],
+    runtime: resolved.runtime,
+    bun: resolved.bun && { ...resolved.bun, info: bunInfo! },
+  });
   try {
     // .app and .sh outputs use v1, so --lazy fails here for them too.
     const lazyFiles = await selectLazyMembers({
@@ -3910,6 +4048,7 @@ export default async function caxa({
         metadataFile,
         components,
         dependencies,
+        properties,
       });
     } else if (output.endsWith(".sh")) {
       await validateOutput(output, force);
@@ -3944,6 +4083,7 @@ export default async function caxa({
           metadataFile,
           components,
           dependencies,
+          properties,
         });
         if (!identifier) {
           identifier = await createContentAddressedIdentifier(payloadPath);
@@ -4035,6 +4175,7 @@ export default async function caxa({
           payloadIndex,
           lazy: lazyMembers,
           aligned: alignedFrames,
+          properties,
         });
       } finally {
         await removePath(payloadPath);
