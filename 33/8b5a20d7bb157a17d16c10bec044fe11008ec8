@@ -1,0 +1,25 @@
+README.md
+  s_a7f6131f87245a::t_026c5fa207ccfc 210-211
+docs/THREAT_MODEL.md
+  s_a7f6131f87245a::t_2f3871e73719cd 85
+source/index.mts
+  s_a7f6131f87245a::t_cce49901eed2e5 1058-1249,2096,2100-2109,2552-2556,2564,2572,3364-3369,3386,3497-3502,3523
+test/e2e.test.mjs
+  s_a7f6131f87245a::t_453960fdb722c2 3184-3468
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "338b5a20d7bb157a17d16c10bec044fe11008ec8",
+  "prompts": {},
+  "sessions": {
+    "s_a7f6131f87245a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f70b0f6f-c733-4831-ba9c-fb06a34a44c6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
