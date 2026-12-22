@@ -3977,7 +3977,27 @@ console.log(JSON.stringify({
         }
         const bun = components.find((component) => component.name === "bun");
         assert.match(bun.purl, /^pkg:generic\/oven-sh\/bun@/);
-        assert.ok(bun.components.some((c) => c.name === "webkit"));
+        const libraries = bun.components.map((c) => c.name).sort();
+        // Bun reports these versions, but its own code replaces the libraries.
+        for (const name of ["ares", "llhttp", "mimalloc", "uv", "zlib"]) {
+          assert.ok(!libraries.includes(name), `${name} is not linked`);
+        }
+        if (bun.version === "1.5.0") {
+          assert.deepEqual(libraries, [
+            "boringssl",
+            "highway",
+            ...(process.platform === "darwin" ? [] : ["icu"]),
+            "lolhtml",
+            "lsqpack",
+            "lsquic",
+            "rust-argon2",
+            ...(process.platform === "darwin" ? [] : ["sqlite"]),
+            "tinycc",
+            "usockets",
+            "uwebsockets",
+            "webkit",
+          ]);
+        }
         assert.ok(!components.some((c) => c.name === "node"));
       } finally {
         cleanup(root);
