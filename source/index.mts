@@ -901,6 +901,8 @@ interface RuntimeOptions {
   bunMode?: BunMode;
   entry?: string;
   bunBuildArgs?: readonly string[];
+  // Write Bun's executable as the output, with no stub or payload.
+  direct?: boolean;
 }
 
 interface TargetOptions extends RuntimeOptions {
@@ -947,6 +949,7 @@ interface CliOptions {
   bunMode?: BunMode;
   entry?: string;
   bunBuildArgs?: string[];
+  direct?: boolean;
   stub?: string;
   identifier?: string;
   removeBuildDirectory: boolean;
@@ -1343,6 +1346,9 @@ function createCliHelpText(version: string): string {
       --bun <path>                           Bun 1.5.0 or later (default: 'bun' on PATH). caxa never downloads it.
       --bun-mode <mode>                      'bytecode' (default) or 'aot' (experimental in Bun, machine code, no JIT).
       --bun-build-arg <arg>                  Pass one 'bun build' flag through, as '--flag' or '--flag=value'. Repeatable.
+      --direct                               With --runtime bun, write Bun's executable as the output, with no stub or
+                                             payload. It can be code signed. Takes no command, and fails if the input
+                                             holds files that were not compiled into it.
       --no-strip-node                        Bundle the Node.js executable with its symbol table (by default it is
                                              stripped; on macOS it is then signed ad hoc).
       -s, --stub <path>                      Path to the stub.
@@ -1435,6 +1441,7 @@ const cliOptions = {
   "bun-mode": { type: "string" },
   entry: { type: "string" },
   "bun-build-arg": { type: "string", multiple: true },
+  direct: { type: "boolean" },
   "no-strip-node": { type: "boolean" },
   stub: { type: "string", short: "s" },
   identifier: { type: "string" },
@@ -1538,6 +1545,7 @@ function parseCliArguments(argv: string[]): ParsedCliArguments {
       bunMode: values["bun-mode"] as BunMode | undefined,
       entry: values.entry,
       bunBuildArgs: values["bun-build-arg"],
+      direct: values.direct,
       stub: values.stub,
       identifier: values.identifier,
       removeBuildDirectory: values["no-remove-build-directory"] ? false : true,
@@ -3476,6 +3484,7 @@ interface ResolvedRuntime {
   runtime: Runtime;
   command: string[];
   bun?: { mode: BunMode; entry: string; args: readonly string[] };
+  direct: boolean;
 }
 
 const bunExecutableName = () =>
@@ -3508,8 +3517,12 @@ function resolveRuntime(
   const runtime =
     requestedRuntime(target) ?? requestedRuntime(shared) ?? "node";
   let command = target.command ?? [];
+  const direct = target.direct ?? shared.direct ?? false;
 
   if (runtime !== "bun") {
+    if (direct) {
+      throw new Error("‘direct’ needs --runtime bun.");
+    }
     for (const name of ["bunMode", "entry", "bunBuildArgs"] as const) {
       if (target[name] !== undefined) {
         throw new Error(`‘${name}’ needs --runtime bun.`);
@@ -3518,7 +3531,7 @@ function resolveRuntime(
     if (command.length === 0) {
       throw new Error("Missing required argument ‘command’.\n");
     }
-    return { runtime, command };
+    return { runtime, command, direct };
   }
 
   const mode = target.bunMode ?? shared.bunMode ?? "bytecode";
@@ -3533,10 +3546,61 @@ function resolveRuntime(
   }
   const args = target.bunBuildArgs ?? shared.bunBuildArgs ?? [];
   validateBunBuildArgs(args);
-  if (command.length === 0) {
+  if (direct) {
+    if (command.length > 0) {
+      throw new Error(
+        "--direct takes no command: the output is the executable itself.",
+      );
+    }
+  } else if (command.length === 0) {
     command = [`{{caxa}}/app/${bunExecutableName()}`];
   }
-  return { runtime, command, bun: { mode, entry, args } };
+  return { runtime, command, bun: { mode, entry, args }, direct };
+}
+
+// Rejects options that only shape a stub or payload, which --direct has not.
+function assertNoPayloadOptions(
+  output: string,
+  options: Record<string, unknown>,
+): void {
+  if (output.endsWith(".sh") || output.endsWith(".app")) {
+    throw new Error(`--direct cannot write ‘${output}’, only an executable.`);
+  }
+  for (const [name, value] of Object.entries(options)) {
+    const given = Array.isArray(value) ? value.length > 0 : Boolean(value);
+    if (given) {
+      throw new Error(
+        `‘${name}’ cannot be used with --direct, which writes no stub or payload.`,
+      );
+    }
+  }
+}
+
+async function writeDirectOutput({
+  input,
+  output,
+  force,
+  metadataFile,
+  plan,
+}: {
+  input: string;
+  output: string;
+  force: boolean;
+  metadataFile: string;
+  plan: PayloadPlan;
+}): Promise<void> {
+  await validateOutput(output, force);
+  await writeMetadataFile({
+    input,
+    output,
+    metadataFile,
+    components: plan.components,
+    dependencies: plan.dependencies,
+    properties: plan.properties,
+  });
+  // A plain copy keeps the signature Bun wrote.
+  await fsp.copyFile(plan.compiled!.executable, output);
+  await fsp.chmod(output, 0o755);
 }
 
 // Bun compiles for the machine it runs on, so a stub for another platform
@@ -3595,12 +3659,15 @@ async function planPayload({
   commands,
   runtime,
   bun,
+  directName,
 }: {
   input: string;
   exclude: readonly string[];
   commands: string[][];
   runtime: Runtime;
   bun?: ResolvedRuntime["bun"] & { info: BunInfo };
+  // Set for --direct: the output's file name.
+  directName?: string;
 }): Promise<PayloadPlan> {
   const nodeName = path.basename(await fsp.realpath(process.execPath));
   const commandFiles = await resolveCommandFiles({
@@ -3630,12 +3697,22 @@ async function planPayload({
         entry: bun.entry,
         mode: bun.mode,
         args: bun.args,
-        name: bunExecutableName(),
+        name: directName ?? bunExecutableName(),
       })
     : undefined;
   try {
     let files = await collectFiles(input, exclude, commandFiles);
-    if (compiled) {
+    if (compiled && directName !== undefined) {
+      const compiledFiles = new Set(compiled.inputs);
+      const left = files.filter((file) => !compiledFiles.has(file));
+      if (left.length > 0) {
+        const shown = left.slice(0, 10).map((file) => `‘${file}’`);
+        throw new Error(
+          `--direct writes only the executable, so ${left.length} input files would be left out: ${shown.join(", ")}${left.length > shown.length ? ", …" : ""}. Exclude them with --exclude, or build without --direct.`,
+        );
+      }
+      files = [];
+    } else if (compiled) {
       const taken = files.find((file) =>
         ["app", `app/${bunExecutableName()}`].includes(file),
       );
@@ -3695,6 +3772,14 @@ async function removeCompiled(compiled: CompiledBun | undefined) {
   }
 }
 
+const hostStub = () =>
+  url.fileURLToPath(
+    new URL(
+      `../stubs/stub--${process.platform}--${process.arch}`,
+      import.meta.url,
+    ),
+  );
+
 export async function caxaBatch({
   input,
   targets,
@@ -3705,13 +3790,9 @@ export async function caxaBatch({
   bunMode,
   entry,
   bunBuildArgs,
-  stub = url.fileURLToPath(
-    new URL(
-      `../stubs/stub--${process.platform}--${process.arch}`,
-      import.meta.url,
-    ),
-  ),
-  compression = "zstd",
+  direct,
+  stub: requestedStub,
+  compression: requestedCompression,
   payloadFormat,
   lazy = [],
   lazyAuto = false,
@@ -3730,17 +3811,47 @@ export async function caxaBatch({
     throw new Error("At least one target must be defined.");
   }
 
-  const shared = { includeNode, runtime, bunMode, entry, bunBuildArgs };
+  const stub = requestedStub ?? hostStub();
+  const compression = requestedCompression ?? "zstd";
+  const shared = {
+    includeNode,
+    runtime,
+    bunMode,
+    entry,
+    bunBuildArgs,
+    direct,
+  };
   const resolved = targets.map((target) => {
     if (target.output.endsWith(".app") || target.output.endsWith(".sh")) {
       throw new Error(
         "Batch builds currently support native stub outputs only (not .app or .sh).",
       );
     }
-    assertCompressionSupported(target.output, compression);
-    resolvePayloadFormat(payloadFormat, target.output);
-    return { target, ...resolveRuntime(target, shared) };
+    const resolvedTarget = resolveRuntime(target, shared);
+    if (resolvedTarget.direct) {
+      const { identifier, uncompressionMessage } = target;
+      assertNoPayloadOptions(target.output, {
+        identifier,
+        uncompressionMessage,
+      });
+    } else {
+      assertCompressionSupported(target.output, compression);
+      resolvePayloadFormat(payloadFormat, target.output);
+    }
+    return { target, ...resolvedTarget };
   });
+  // In a mixed batch the shared payload options apply to the other targets.
+  if (resolved.every((item) => item.direct)) {
+    assertNoPayloadOptions(targets[0].output, {
+      stub: requestedStub,
+      compression: requestedCompression,
+      payloadFormat,
+      lazy,
+      lazyAuto,
+      upx,
+      upxArgs,
+    });
+  }
 
   // Targets with the same runtime share one payload. Each Bun target compiles
   // its own entry, so it has a payload of its own.
@@ -3752,7 +3863,9 @@ export async function caxaBatch({
 
   let bunInfo: BunInfo | undefined;
   if (resolved.some((item) => item.runtime === "bun")) {
-    await assertStubForHost(stub);
+    if (resolved.some((item) => item.runtime === "bun" && !item.direct)) {
+      await assertStubForHost(stub);
+    }
     bunInfo = await findBun(bun);
   } else if ([bun, bunMode, entry, bunBuildArgs].some((v) => v !== undefined)) {
     throw new Error("The Bun options need a target with --runtime bun.");
@@ -3762,23 +3875,26 @@ export async function caxaBatch({
   const plans: Array<PayloadPlan & { lazyFiles: string[] }> = [];
   try {
     for (const group of groups.values()) {
-      const [{ runtime, bun: bunBuild, target }] = group;
+      const [{ runtime, bun: bunBuild, target, direct }] = group;
       const plan = await planPayload({
         input,
         exclude,
         commands: group.map((item) => item.command),
         runtime,
         bun: bunBuild && { ...bunBuild, info: bunInfo! },
+        directName: direct ? path.basename(target.output) : undefined,
       });
       plans.push({ ...plan, lazyFiles: [] });
       plans[plans.length - 1].lazyFiles = await selectLazyMembers({
         input,
         files: plan.files,
         patterns: lazy,
-        framed: isFramedPayload(
-          compression,
-          resolvePayloadFormat(payloadFormat, target.output),
-        ),
+        framed:
+          !direct &&
+          isFramedPayload(
+            compression,
+            resolvePayloadFormat(payloadFormat, target.output),
+          ),
         output: target.output,
         auto: lazyAuto,
         commandFiles: plan.commandFiles,
@@ -3795,7 +3911,19 @@ export async function caxaBatch({
         compiled,
         lazyFiles,
       } = plans[index];
+      const plan = plans[index];
       index += 1;
+      if (group[0].direct) {
+        const [{ target }] = group;
+        await writeDirectOutput({
+          input,
+          output: target.output,
+          force: target.force ?? force,
+          metadataFile: target.metadataFile ?? "binary-metadata.json",
+          plan,
+        });
+        continue;
+      }
       const includeNode = group[0].runtime === "node";
       const output = group[0].target.output;
       const batchPayloadFormat = resolvePayloadFormat(payloadFormat, output);
@@ -3880,15 +4008,11 @@ export default async function caxa({
   bunMode,
   entry,
   bunBuildArgs,
-  stub = url.fileURLToPath(
-    new URL(
-      `../stubs/stub--${process.platform}--${process.arch}`,
-      import.meta.url,
-    ),
-  ),
+  direct,
+  stub: requestedStub,
   identifier,
   uncompressionMessage,
-  compression = resolveCompressionForOutput(output),
+  compression: requestedCompression,
   payloadFormat,
   lazy = [],
   lazyAuto = false,
@@ -3909,6 +4033,7 @@ export default async function caxa({
   bunMode?: BunMode;
   entry?: string;
   bunBuildArgs?: readonly string[];
+  direct?: boolean;
   stub?: string;
   identifier?: string;
   removeBuildDirectory?: boolean;
@@ -3932,23 +4057,48 @@ export default async function caxa({
     bunMode,
     entry,
     bunBuildArgs,
+    direct,
   });
   const { command } = resolved;
+  const stub = requestedStub ?? hostStub();
+  const compression =
+    requestedCompression ?? resolveCompressionForOutput(output);
   const includeNode = resolved.runtime === "node";
   if (resolved.runtime !== "bun" && bun !== undefined) {
     throw new Error("‘bun’ needs --runtime bun.");
+  }
+  if (resolved.direct) {
+    assertNoPayloadOptions(output, {
+      stub: requestedStub,
+      compression: requestedCompression,
+      payloadFormat,
+      identifier,
+      uncompressionMessage,
+      lazy,
+      lazyAuto,
+      upx,
+      upxArgs,
+    });
   }
   assertCompressionSupported(output, compression);
   // Fails early when v2 is requested for .app or .sh outputs.
   const payloadFormatForOutput = resolvePayloadFormat(payloadFormat, output);
   let bunInfo: BunInfo | undefined;
   if (resolved.bun) {
-    if (!output.endsWith(".app") && !output.endsWith(".sh")) {
+    if (!resolved.direct && !/\.(app|sh)$/.test(output)) {
       await assertStubForHost(stub);
     }
     bunInfo = await findBun(bun);
   }
 
+  const plan = await planPayload({
+    input,
+    exclude,
+    commands: [command],
+    runtime: resolved.runtime,
+    bun: resolved.bun && { ...resolved.bun, info: bunInfo! },
+    directName: resolved.direct ? path.basename(output) : undefined,
+  });
   const {
     commandFiles,
     files,
@@ -3956,13 +4106,7 @@ export default async function caxa({
     dependencies,
     properties,
     compiled,
-  } = await planPayload({
-    input,
-    exclude,
-    commands: [command],
-    runtime: resolved.runtime,
-    bun: resolved.bun && { ...resolved.bun, info: bunInfo! },
-  });
+  } = plan;
   try {
     // .app and .sh outputs use v1, so --lazy fails here for them too.
     const lazyFiles = await selectLazyMembers({
@@ -3970,6 +4114,7 @@ export default async function caxa({
       files,
       patterns: lazy,
       framed:
+        !resolved.direct &&
         !output.endsWith(".app") &&
         !output.endsWith(".sh") &&
         isFramedPayload(compression, payloadFormatForOutput),
@@ -3978,7 +4123,9 @@ export default async function caxa({
       commandFiles,
     });
 
-    if (output.endsWith(".app")) {
+    if (resolved.direct) {
+      await writeDirectOutput({ input, output, force, metadataFile, plan });
+    } else if (output.endsWith(".app")) {
       await validateOutput(output, force);
 
       if (process.platform !== "darwin")
@@ -4235,6 +4382,7 @@ if (
         bunMode: parsedArguments.options.bunMode,
         entry: parsedArguments.options.entry,
         bunBuildArgs: parsedArguments.options.bunBuildArgs,
+        direct: parsedArguments.options.direct,
         stub: parsedArguments.options.stub,
         compression: parsedArguments.options.compression,
         payloadFormat: parsedArguments.options.payloadFormat,

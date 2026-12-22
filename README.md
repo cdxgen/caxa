@@ -270,6 +270,9 @@ Options:
   --bun <path>                           Bun 1.5.0 or later (default: 'bun' on PATH). caxa never downloads it.
   --bun-mode <mode>                      'bytecode' (default) or 'aot' (experimental in Bun, machine code, no JIT).
   --bun-build-arg <arg>                  Pass one 'bun build' flag through, as '--flag' or '--flag=value'. Repeatable.
+  --direct                               With --runtime bun, write Bun's executable as the output, with no stub or
+                                         payload. It can be code signed. Takes no command, and fails if the input
+                                         holds files that were not compiled into it.
   --no-strip-node                        Bundle the Node.js executable with its symbol table (by default it is
                                          stripped; on macOS it is then signed ad hoc).
   -s, --stub <path>                      Path to the stub.
