@@ -4,6 +4,13 @@
 
 This is a high-performance fork of `caxa`. Version 4.0 rewrites the runtime stub in Rust and is built for large applications: the payload is compressed and extracted in parallel frames, executables that most runs never touch are extracted on first use, large files decode straight into place, and the bundled Node runtime is stripped. Version 3.0 introduced portable Node bundling and zstd-compressed native payloads on top of the build/runtime improvements from the 2.x line. Version 3.1 focused on binary size and startup latency: high-ratio zstd payloads by default, a leaner UPX strategy, and an on-disk V8 compile cache.
 
+### What's new in v5.0
+
+- **Bun runtime**: `--runtime bun --entry <file>` compiles the application with Bun 1.5.0 or later and packs the executable with its native tools and data, in place of Node.js. `--direct` writes Bun's executable without a stub, so it can be code signed. See [Bun Runtime](#bun-runtime).
+- **`CAXA_APP_DIR`**: The application finds the directory it was extracted to in this variable, which a compiled executable needs since its own modules report virtual paths. See [Environment Variables](#environment-variables).
+- **Command files are always kept**: A file the command names through `{{caxa}}/...` is packaged whatever the excludes say, and the build fails when such a file is not in the input directory.
+- **Default excludes**: Top-level files named after cdxgen's build outputs are no longer excluded; see below.
+
 ### Upgrading from 4.x
 
 Version 5 no longer excludes top-level files and directories whose names start with `cdxgen`, `cdx-` or `hbom`. These patterns were meant for cdxgen's own earlier build outputs and dropped other applications' files of the same names. If your input directory holds such files that must stay out of the binary, pass them to `--exclude`, along with any defaults you still want.
