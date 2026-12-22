@@ -3634,11 +3634,75 @@ async function assertStubForHost(stub: string): Promise<void> {
 
 const compiledSource = /\.[cm]?[jt]sx?$/;
 
-// Whether a compiled file is a dependency's module, which must not be packed a
-// second time. Everything else stays: data, native files and the application's
-// own sources, which it may still read or spawn.
-function isCompiledDependency(file: string): boolean {
-  return compiledSource.test(file) && file.split("/").includes("node_modules");
+// The directory of the installed package a file under node_modules belongs to.
+function packageDirectoryOf(file: string): string | undefined {
+  const segments = file.split("/");
+  const index = segments.lastIndexOf("node_modules");
+  if (index === -1) {
+    return undefined;
+  }
+  const length = segments[index + 1]?.startsWith("@") ? 3 : 2;
+  return segments.length > index + length
+    ? segments.slice(0, index + length).join("/")
+    : undefined;
+}
+
+// The dependency modules Bun compiled, which must not be packed a second time.
+// Everything else stays: data, native files and the application's own sources,
+// which it may still read or spawn. A package in the payload with nothing
+// compiled (one left external, say) loads from disk, and so do the packages it
+// depends on, so their files stay even when Bun compiled them too.
+async function filesNotToPackAgain(
+  input: string,
+  files: readonly string[],
+  compiledInputs: readonly string[],
+): Promise<Set<string>> {
+  const compiled = new Set(
+    compiledInputs.filter(
+      (file) => compiledSource.test(file) && packageDirectoryOf(file),
+    ),
+  );
+  const compiledPackages = new Set([...compiled].map(packageDirectoryOf));
+  const installed = new Map<string, string>();
+  for (const file of files) {
+    const directory = packageDirectoryOf(file);
+    if (directory !== undefined) {
+      installed.set(directory, directory);
+    }
+  }
+
+  const inputRealPath = await fsp.realpath(input);
+  const fromDisk = new Set(
+    [...installed.keys()].filter(
+      (directory) => !compiledPackages.has(directory),
+    ),
+  );
+  // A Set yields the members added while it is being walked.
+  for (const directory of fromDisk) {
+    const manifest = await readJsonFile(
+      path.join(input, directory, "package.json"),
+    ).catch(() => undefined);
+    const names = Object.keys({
+      ...manifest?.dependencies,
+      ...manifest?.optionalDependencies,
+      ...manifest?.peerDependencies,
+    });
+    for (const name of names) {
+      const dependency = await resolveInstalledPackage(
+        inputRealPath,
+        directory,
+        name,
+        installed,
+      );
+      if (dependency !== undefined) {
+        fromDisk.add(dependency);
+      }
+    }
+  }
+
+  return new Set(
+    [...compiled].filter((file) => !fromDisk.has(packageDirectoryOf(file)!)),
+  );
 }
 
 // What goes into one payload: the input files, and for Bun the executable
@@ -3721,13 +3785,11 @@ async function planPayload({
           `‘${taken}’ in the input directory is where --runtime bun puts the executable; rename or exclude it.`,
         );
       }
-      const omitted = new Set(
-        compiled.inputs.filter(
-          (file) => isCompiledDependency(file) && !commandFiles.has(file),
-        ),
-      );
+      const omitted = await filesNotToPackAgain(input, files, compiled.inputs);
       const before = files.length;
-      files = files.filter((file) => !omitted.has(file));
+      files = files.filter(
+        (file) => !omitted.has(file) || commandFiles.has(file),
+      );
       if (before > files.length) {
         console.log(
           `caxa: ${before - files.length} dependency modules are compiled into the executable and not packed again.`,
