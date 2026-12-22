@@ -162,6 +162,7 @@ The price is the names of Node's internal C++ functions in native stack traces, 
 
 - **Cross-Platform**: Supports Windows (x64 & ARM64), macOS (Intel & ARM), and Linux (x64, ARM64, ARMv7).
 - **Zero Config**: No need to manually define assets.
+- **Bun Runtime**: `--runtime bun` compiles the entry point with Bun and packs the executable with your native tools and data; see [Bun Runtime](#bun-runtime).
 - **Native Modules**: Fully supports projects with native C++ bindings (`.node` files).
 - **No Magic**: Does not patch `require()`. Filesystem access works exactly as it does in a standard Node.js environment.
 - **Portable Runtime Shims**: Bundled Node launchers automatically configure runtime library lookup paths when the host Node executable depends on non-system dynamic libraries.
@@ -241,6 +242,35 @@ For multi-command projects, use batch mode to build several native outputs while
 $ pnpm --package=@cdxgen/caxa dlx caxa --input . --targets-file caxa-targets.json
 ```
 
+#### Bun Runtime
+
+With `--runtime bun`, caxa compiles `--entry` with [Bun](https://bun.com) into `app/main` (`app/main.exe` on Windows) and packs that executable instead of Node.js. The command defaults to it.
+
+```console
+$ npx caxa --input . --output my-app --runtime bun --entry src/cli.js
+$ npx caxa --input . --output cdxgen --runtime bun --entry bin/cdxgen.js -- "{{caxa}}/app/main" "{{caxa}}/data/rules.json"
+```
+
+You need Bun 1.5.0 or later, on `PATH` or named by `--bun`. caxa never downloads it. Bun compiles for the machine it runs on, so a `--stub` for another platform is refused and there is no cross-compilation. `--bun-mode bytecode` (the default) builds with `--bytecode --format=esm --minify --trim`; `aot` compiles to machine code, is experimental in Bun, and disables macros. `--trim` is experimental in Bun too, so test the features of your application in the finished binary. `--bun-build-arg` passes further `bun build` flags through, one per argument, with a value joined as `--flag=value`. Only a fixed list is accepted, since Bun ignores flags it does not know and some flags would let the build or the binary load code from the directory it runs in.
+
+**What is packed.** caxa packs the executable and every file of `--input` that the excludes keep, with one exception: JavaScript and TypeScript files (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.jsx`, `.tsx`) under `node_modules` that Bun reports as compiled are not packed a second time. Everything else stays, because caxa cannot know what the program reads or starts at run time: your own sources, `package.json` files, data, native tools and addons, and modules Bun did not compile. A file the command names is always kept. A package in the payload with nothing compiled (one left external with `--bun-build-arg=--external=<name>`, say) loads from disk, so the packages it depends on keep their files. To leave more out, use `--exclude`, and remember that it replaces the default excludes.
+
+```console
+$ npx caxa --input . --output my-app --runtime bun --entry src/cli.js --exclude "node_modules" "src"
+```
+
+**Finding files at run time.** Inside the compiled executable, `__dirname` and `import.meta.dir` point into Bun's virtual file system. Use `CAXA_APP_DIR` to reach the extracted files, for example `path.join(process.env.CAXA_APP_DIR, "node_modules/tool/bin/tool")`. A plain `require("name")` of an external package fails there; load it with `createRequire(path.join(process.env.CAXA_APP_DIR, "package.json"))`. A script of your own that stays on disk and is loaded or spawned at run time finds only the files in the payload, so a package it needs that was compiled into the executable has to be left external.
+
+**Isolation from the working directory.** Bun reads `bunfig.toml` and `.env` from the directory it runs in, and a `bunfig.toml` can replace the entry point of a build. caxa runs Bun with an empty `--config` file and `--no-env-file`, removes `BUN_OPTIONS` from its environment, and builds the executable with the autoloading of `bunfig.toml`, `.env`, `tsconfig.json` and `package.json` off. The input's `tsconfig.json` and `package.json` still shape how Bun resolves imports during the build, as they are part of the project. Bun itself runs in `--input`, so `--entry` and relative paths in `--bun-build-arg` are resolved there.
+
+**The environment of the finished binary.** As a Node application honours `NODE_OPTIONS`, a Bun executable honours `BUN_BE_BUN=1`, which makes it behave as the `bun` command in both modes, and in `bytecode` mode `BUN_OPTIONS`, which can preload other code. Where the environment is not trusted, unset both.
+
+**Without a stub (`--direct`).** When the application is only its executable, `--direct` writes Bun's output as the final file. There is no extraction, and because nothing is appended to it, the file can be code signed. The build fails if `--input` holds files that were not compiled and are not excluded (usually at least `package.json`), so that nothing is left behind unnoticed. `--direct` takes no command and none of the stub or payload options, and it cannot write `.sh` or `.app` outputs. `CAXA_APP_DIR` and `CAXA_EXECUTABLE` are not set, since no stub runs.
+
+**Metadata.** The metadata file of a Bun build lists the compiled packages along with the packaged ones, the Bun that compiled them with the libraries it reports as built in, and `cdx:caxa:runtime` and `cdx:caxa:bunMode` on the parent component. It holds no Node.js component and no build arguments.
+
+In batch mode each target may set its own `runtime`, `entry`, `bunMode`, `bunBuildArgs` and `direct`. Targets that share a runtime share one payload, and each Bun target has its own.
+
 ### CLI Reference
 
 ```text
@@ -296,7 +326,7 @@ Options:
   -h, --help                             Display help for command.
 ```
 
-`--payload-format` is described under [Payload Formats](#payload-formats), `--lazy` and `--lazy-auto` under [Lazy Members](#lazy-members), and `--no-strip-node` under [Stripped Node Runtime](#stripped-node-runtime). A relative `--metadata-file` (or `metadataFile`) is resolved against the output's directory and an absolute one is used as is; its directory must exist. With `--targets-file`, each target takes `output` and `command`, and optionally `metadataFile`, `identifier`, `uncompressionMessage` and `force`. Those are per-target only (the `--metadata-file`, `--identifier` and `-m` flags do not apply in batch mode); the build options, from `--exclude` to `--upx`, apply to every target.
+`--payload-format` is described under [Payload Formats](#payload-formats), `--lazy` and `--lazy-auto` under [Lazy Members](#lazy-members), and `--no-strip-node` under [Stripped Node Runtime](#stripped-node-runtime). A relative `--metadata-file` (or `metadataFile`) is resolved against the output's directory and an absolute one is used as is; its directory must exist. With `--targets-file`, each target takes `output` and `command` (optional with the Bun runtime), and optionally `metadataFile`, `identifier`, `uncompressionMessage`, `force`, `runtime`, `entry`, `bunMode`, `bunBuildArgs` and `direct`. Those are per-target only (the `--metadata-file`, `--identifier` and `-m` flags do not apply in batch mode); the build options, from `--exclude` to `--upx`, apply to every target.
 
 ### Programmatic Usage
 
@@ -342,11 +372,17 @@ The options mirror the CLI flags:
 | ---------------------- | ------------------------- | -------------------------------------------- |
 | `input`                | `--input`                 | required                                     |
 | `output`               | `--output`                | required (`caxa` only)                       |
-| `command`              | the command               | required (`caxa` only)                       |
+| `command`              | the command               | required with Node.js (`caxa` only)          |
 | `targets`              | `--targets-file`          | required (`caxaBatch` only)                  |
 | `metadataFile`         | `--metadata-file`         | `"binary-metadata.json"`, next to the output |
 | `exclude`              | `--exclude`               | `defaultExcludes`                            |
+| `runtime`              | `--runtime`               | `"node"`                                     |
 | `includeNode`          | `--no-include-node`       | `true`                                       |
+| `entry`                | `--entry`                 | required with `runtime: "bun"`               |
+| `bun`                  | `--bun`                   | `bun` on `PATH`                              |
+| `bunMode`              | `--bun-mode`              | `"bytecode"`                                 |
+| `bunBuildArgs`         | `--bun-build-arg`         | `[]`                                         |
+| `direct`               | `--direct`                | `false`                                      |
 | `stripNode`            | `--no-strip-node`         | `true`                                       |
 | `stub`                 | `--stub`                  | the stub for the build host                  |
 | `identifier`           | `--identifier`            | derived from the payload                     |
@@ -358,7 +394,7 @@ The options mirror the CLI flags:
 | `upx`, `upxArgs`       | `--upx`, `--upx-args`     | `false`, `[]`                                |
 | `force`                | `--no-force`              | `true`                                       |
 
-`caxaBatch` supports native outputs only and builds the payload once; each target takes `output`, `command` and the optional `metadataFile`, `identifier`, `uncompressionMessage` and `force`.
+`caxaBatch` supports native outputs only and builds the payload once; each target takes `output`, `command` and the optional `metadataFile`, `identifier`, `uncompressionMessage`, `force`, `runtime`, `entry`, `bunMode`, `bunBuildArgs` and `direct`.
 
 ### Runtime Behavior
 
@@ -455,7 +491,7 @@ Example `binary-metadata.json`:
 ### Anti-Features
 
 - **No Source Hiding**: This is a packaging tool, not an obfuscator. The source code is extracted to the disk at runtime.
-- **No Cross-Compilation**: The machine running `caxa` must have the same architecture/OS as the target if you want to bundle the _correct_ Node.js binary. You cannot bundle a Windows Node.js executable from a macOS machine (unless you provide it manually via custom scripts). See [docs/cross-platform-builds.md](docs/cross-platform-builds.md) for a guide on cross-compiling for Musl (Alpine Linux) using static Node.js binaries.
+- **No Cross-Compilation**: Bun builds target the machine that runs `caxa`. The machine running `caxa` must have the same architecture/OS as the target if you want to bundle the _correct_ Node.js binary. You cannot bundle a Windows Node.js executable from a macOS machine (unless you provide it manually via custom scripts). See [docs/cross-platform-builds.md](docs/cross-platform-builds.md) for a guide on cross-compiling for Musl (Alpine Linux) using static Node.js binaries.
 
 ### Development
 

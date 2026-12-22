@@ -31,6 +31,7 @@ Results go to `<out>/results.json` and `<out>/summary.md`. Per-target build logs
    A `pnpm` shim on `PATH` times the `pnpm dlx caxa` call, reported as `caxa s`, separately from the pnpm install.
 
 2. **Measure**, per binary:
+   - runtime, read from what the binary extracts: `node`, `bun` (compiled into `app/main`), `none`, or `bun (direct)` for a `--direct` binary, which extracts nothing and so has no payload figures
    - binary size
    - payload file count and bytes, from one extraction
    - cold start: `--version` with an empty `CAXA_TEMP_DIR`, which includes extraction

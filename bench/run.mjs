@@ -291,16 +291,24 @@ function measure(target) {
   const env = { ...process.env, CAXA_TEMP_DIR: cache, CAXA_PREFETCH: "0" };
   const version = () => run(bin, ["--version"], { env });
 
-  // Payload shape from one fresh extraction.
+  // Payload shape from one fresh extraction. A `--direct` binary is Bun's own
+  // executable and extracts nothing.
   rmSync(cache, { recursive: true, force: true });
   const first = version();
   if (first.status !== 0) return { error: `--version exited ${first.status}` };
   const appsRoot = path.join(cache, "apps");
-  const [id] = readdirSync(appsRoot);
-  const payload = fileCountAndBytes(
-    path.join(appsRoot, id, "0"),
-    new Set([".node-compile-cache"]),
-  );
+  let runtime = "bun (direct)";
+  let payload = { files: undefined, bytes: undefined };
+  if (existsSync(appsRoot)) {
+    const [id] = readdirSync(appsRoot);
+    const appDir = path.join(appsRoot, id, "0");
+    runtime = existsSync(path.join(appDir, "app", "main"))
+      ? "bun"
+      : existsSync(path.join(appDir, "node_modules", ".bin", "node"))
+        ? "node"
+        : "none";
+    payload = fileCountAndBytes(appDir, new Set([".node-compile-cache"]));
+  }
 
   const cold = [];
   for (let i = 0; i < runs; i++) {
@@ -312,6 +320,7 @@ function measure(target) {
   for (let i = 0; i < runs; i++) warm.push(timeMs(version)[0]);
 
   return {
+    runtime,
     binaryBytes: statSync(bin).size,
     payloadFiles: payload.files,
     payloadBytes: payload.bytes,
@@ -488,8 +497,8 @@ function markdown(current, baseline, regressions) {
     `cdxgen ${current.cdxgenCommit} · ${current.platform} · node ${current.node} · ${current.runs} runs · ${current.date}`,
     baseline ? `\nBaseline: ${baseline.caxa} (${baseline.date})` : "",
     "",
-    "| Target | Build | caxa s | Size MiB | Files | Cold ms (median) | Warm ms (median) | Smoke |",
-    "|---|---|---:|---:|---:|---:|---:|---|",
+    "| Target | Runtime | Build | caxa s | Size MiB | Files | Cold ms (median) | Warm ms (median) | Smoke |",
+    "|---|---|---|---:|---:|---:|---:|---:|---|",
   ];
   for (const [t, r] of Object.entries(current.targets)) {
     const m = r.metrics ?? {};
@@ -501,7 +510,7 @@ function markdown(current, baseline, regressions) {
         ? "–"
         : `${fmt(v)}${baseline && bv != null ? ` (${pct(v, bv)})` : ""}`;
     lines.push(
-      `| ${t} | ${r.build.ok ? "ok" : "**FAIL**"} | ${cell(r.build.caxaMs, b(t)?.build?.caxaMs, (x) => (x / 1000).toFixed(1))} | ${cell(m.binaryBytes, b(t)?.metrics?.binaryBytes, (x) => (x / 1048576).toFixed(2))} | ${cell(m.payloadFiles, b(t)?.metrics?.payloadFiles)} | ${cell(m.coldStartMs?.median, b(t)?.metrics?.coldStartMs?.median)} | ${cell(m.warmStartMs?.median, b(t)?.metrics?.warmStartMs?.median)} | ${passed} passed${failed ? `, **${failed} failed**` : ""} |`,
+      `| ${t} | ${m.runtime ?? "–"} | ${r.build.ok ? "ok" : "**FAIL**"} | ${cell(r.build.caxaMs, b(t)?.build?.caxaMs, (x) => (x / 1000).toFixed(1))} | ${cell(m.binaryBytes, b(t)?.metrics?.binaryBytes, (x) => (x / 1048576).toFixed(2))} | ${cell(m.payloadFiles, b(t)?.metrics?.payloadFiles)} | ${cell(m.coldStartMs?.median, b(t)?.metrics?.coldStartMs?.median)} | ${cell(m.warmStartMs?.median, b(t)?.metrics?.warmStartMs?.median)} | ${passed} passed${failed ? `, **${failed} failed**` : ""} |`,
     );
   }
   const failures = Object.entries(current.targets).flatMap(([t, r]) =>
