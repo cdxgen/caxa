@@ -15,6 +15,19 @@
     "deployment",
     "binary"
   ],
+  "files": [
+    "build/",
+    "source/",
+    "stubs/.cargo/",
+    "stubs/Cargo.lock",
+    "stubs/Cargo.toml",
+    "stubs/rustfmt.toml",
+    "stubs/src/",
+    "stubs/stub--*",
+    "AI-DECLARATION.md",
+    "SECURITY.md",
+    "tsconfig.json"
+  ],
   "exports": "./build/index.mjs",
   "types": "./build/index.d.mts",
   "bin": {
