@@ -3502,7 +3502,7 @@ function requestedRuntime({
   if (includeNode === undefined) {
     return runtime;
   }
-  if (runtime !== undefined && includeNode !== (runtime === "node")) {
+  if (runtime !== undefined && runtime !== (includeNode ? "node" : "none")) {
     throw new Error(
       `--no-include-node (includeNode: false) means --runtime none, so it cannot be used with --runtime ${runtime}.`,
     );
