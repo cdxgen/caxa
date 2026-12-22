@@ -1,0 +1,31 @@
+.github/workflows/main.yml
+  s_a7f6131f87245a::t_50831ba333519c 50-104,133
+README.md
+  s_a7f6131f87245a::t_aee6a980dbc025 165,245-273,329,375,379,381-385,397,494
+SECURITY.md
+  s_a7f6131f87245a::t_03bc4a5d530dcc 35-36,48,107
+bench/README.md
+  s_a7f6131f87245a::t_a624464aa01512 34
+bench/run.mjs
+  s_a7f6131f87245a::t_ede84fa1db2945 294-295,300-311,323,500-501,513
+docs/THREAT_MODEL.md
+  s_a7f6131f87245a::t_9d1fa40f030a94 11,48,100-122,310
+test/e2e.test.mjs
+  s_a7f6131f87245a::t_2d91fdfbec01c4 3628-4056
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4278c12e2823872fc15ecd670e4a04bb84aed3c3",
+  "prompts": {},
+  "sessions": {
+    "s_a7f6131f87245a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f70b0f6f-c733-4831-ba9c-fb06a34a44c6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
