@@ -208,6 +208,8 @@ $ npx caxa --input "." --output "my-app" --lazy-auto -- "{{caxa}}/node_modules/.
 
 `--exclude` patterns **replace** caxa's default excludes rather than adding to them. The defaults drop dotfiles such as `.git`, lock files, `*.sh` and `*.yml`, top-level `docs/` and `test/`, earlier build outputs and `binary-metadata.json`, and the docs, tests, declarations, source maps and tool configs inside `node_modules`. From the CLI, repeat any defaults you still want; from the API, extend `defaultExcludes` (see [Programmatic Usage](#programmatic-usage)).
 
+A file that the command names through `{{caxa}}/...` is packaged whatever the excludes say, default or your own, and caxa reports when it keeps one that was excluded. Only the named file is kept (and, for a symlink, what it points to), not the files it loads. The build fails when the program, or an argument that is a single path (`{{caxa}}/...` or `--option={{caxa}}/...`), is not in the input directory; the bundled Node runtime is the exception, since caxa adds it. A path inside a longer string is reported but does not fail the build. End the path of a directory that the application creates at run time with `/`.
+
 pnpm is also supported. Below is how `cdxgen` SEA binaries gets created.
 
 ```
