@@ -366,6 +366,77 @@ test("caxa v3 default excludes: node_modules docs, tests, maps, declarations, an
   cleanup(fixtureDir, outputBin);
 });
 
+test("caxa app dir: CAXA_APP_DIR is exported, NODE_COMPILE_CACHE only for Node", async () => {
+  const root = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), "caxa-app-dir-")),
+  );
+  const windows = process.platform === "win32";
+  const extension = windows ? ".exe" : "";
+  const input = path.join(root, "input");
+  const env = {
+    ...process.env,
+    CAXA_TEMP_DIR: path.join(root, "cache"),
+    CAXA_APP_DIR: "inherited",
+    TMPDIR: root,
+  };
+  delete env.NODE_COMPILE_CACHE;
+  delete env.CAXA_DISABLE_COMPILE_CACHE;
+  const { default: caxa } = await import("../build/index.mjs");
+  const run = async (name, command, includeNode = false) => {
+    const output = path.join(root, name);
+    await caxa({ input, output, command, includeNode });
+    // .app is run through its inner script, without `open`.
+    const executable = name.endsWith(".app")
+      ? path.join(output, "Contents", "Resources", path.basename(name, ".app"))
+      : output;
+    return execFileSync(executable, [], { encoding: "utf8", env }).trim();
+  };
+  try {
+    fs.mkdirSync(input);
+    fs.writeFileSync(
+      path.join(input, "index.js"),
+      "console.log(JSON.stringify({ dir: __dirname, app: process.env.CAXA_APP_DIR, cache: process.env.NODE_COMPILE_CACHE ?? null }));",
+    );
+    const check = (out, cached) => {
+      const { dir, app, cache } = JSON.parse(out);
+      assert.equal(fs.realpathSync(app), fs.realpathSync(dir));
+      // .sh and .app launchers set no compile cache.
+      assert.equal(
+        cache && fs.realpathSync(path.dirname(cache)),
+        cached ? fs.realpathSync(dir) : null,
+      );
+      if (!windows) assert.equal(app, dir);
+    };
+    const node = [process.execPath, "{{caxa}}/index.js"];
+    check(await run(`node${extension}`, node), true);
+    const bundled = ["{{caxa}}/node_modules/.bin/node", "{{caxa}}/index.js"];
+    check(await run(`bundled${extension}`, bundled, true), true);
+    if (!windows) check(await run("shell.sh", node), false);
+    if (process.platform === "darwin") {
+      check(await run("bundle.app", node), false);
+    }
+
+    const other = windows
+      ? [
+          "cmd.exe",
+          "/d",
+          "/c",
+          "echo %CAXA_APP_DIR%&& if defined NODE_COMPILE_CACHE echo cached",
+        ]
+      : [
+          "/bin/sh",
+          "-c",
+          'echo "$CAXA_APP_DIR"; echo "${NODE_COMPILE_CACHE:-}"',
+        ];
+    const out = await run(`other${extension}`, other);
+    assert.notEqual(out, "inherited");
+    assert.ok(out.startsWith(env.CAXA_TEMP_DIR), out);
+    assert.equal(out.split(/\r?\n/).length, 1, out);
+  } finally {
+    cleanup(root);
+  }
+});
+
 test("caxa v3 e2e: portable bundled Node runtime with zstd payloads", async () => {
   const fixtureDir = path.resolve("test/e2e-fixture-portable-node");
   const outputBin = path.resolve(

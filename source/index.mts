@@ -3354,6 +3354,7 @@ export default async function caxa({
       path.join(output, "Contents", "Resources", name),
       stripIndent`
         #!/usr/bin/env sh
+        export CAXA_APP_DIR="$(CDPATH= cd -- "$(dirname "$0")/application" && pwd -P)"
         ${command
           .map(
             (p) =>
@@ -3451,6 +3452,7 @@ export default async function caxa({
           rmdir "$CAXA_LOCK"
           break
         done
+        export CAXA_APP_DIR="$(CDPATH= cd -- "$CAXA_APP" && pwd -P)"
         exec ${command
           .map((p) => `"${p.replace(/\{\{\s*caxa\s*}}/g, `"$CAXA_APP"`)}"`)
           .join(" ")} "$@"
