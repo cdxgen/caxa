@@ -3466,3 +3466,21 @@ test(
     }
   },
 );
+
+test("caxa default excludes: no file name belongs to one application", async () => {
+  const { defaultExcludes } = await import("../build/index.mjs");
+  for (const name of [
+    "cdxgen",
+    "cdxgen-secure",
+    "cdxgen-arm64",
+    "cdx-audit",
+    "cdx-arm64",
+    "hbom",
+    "cdx-data/rules.json",
+  ]) {
+    assert.ok(
+      !defaultExcludes.some((pattern) => path.matchesGlob(name, pattern)),
+      `${name} must not be excluded by default`,
+    );
+  }
+});
