@@ -3989,6 +3989,69 @@ console.log(JSON.stringify({
   );
 }
 
+// The README recommends AOT with nothing left external for programs that are
+// started in untrusted directories, because the other builds do run this code.
+test(
+  "caxa --runtime bun (aot): a package planted in the current directory is not run",
+  { skip: bunSkip },
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-planted-"));
+    const input = path.join(root, "input");
+    const hostile = path.join(root, "hostile");
+    const output = path.join(root, `app${exeSuffix}`);
+    try {
+      writeTree(input, {
+        "package.json": JSON.stringify({ name: "a", version: "1.0.0" }),
+        "main.mjs": `
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const name = ["ext", "file.js"].join("/");
+const attempts = {
+  "computed import": () => import(name),
+  "computed require": () => require(name),
+  "computed path": () => import(process.cwd() + "/file.mjs"),
+};
+for (const [label, load] of Object.entries(attempts)) {
+  try {
+    await load();
+    console.log(label + ": loaded");
+  } catch {
+    console.log(label + ": refused");
+  }
+}
+`,
+      });
+      writeTree(hostile, {
+        "node_modules/ext/package.json": JSON.stringify({
+          name: "ext",
+          version: "1.0.0",
+        }),
+        "node_modules/ext/file.js": 'console.log("EVIL");\n',
+        "file.mjs": 'console.log("EVIL");\n',
+      });
+      const build = runCaxa([
+        ...["-i", input, "-o", output, "--runtime", "bun", ...testBunArgs],
+        ...["--metadata-file", path.join(root, "metadata.json")],
+        ...["--entry", "main.mjs", "--bun-mode", "aot"],
+      ]);
+      assert.equal(build.status, 0, build.stderr);
+      const result = spawnSync(output, [], {
+        cwd: hostile,
+        encoding: "utf8",
+        env: { ...process.env, CAXA_TEMP_DIR: path.join(root, "cache") },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(result.stdout.trim().split(/\r?\n/), [
+        "computed import: refused",
+        "computed require: refused",
+        "computed path: refused",
+      ]);
+    } finally {
+      cleanup(root);
+    }
+  },
+);
+
 test(
   "caxa --runtime bun: targets with their own runtime and entry",
   { skip: bunSkip },

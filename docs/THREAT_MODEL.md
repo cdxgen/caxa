@@ -120,6 +120,17 @@ Trust boundary 4: caxa process ←→ external tools (`bun`, `cargo`, `zig`, `up
 
 **Residual risk:** Medium — Bun honours `BUN_BE_BUN` in both modes and `BUN_OPTIONS` in bytecode mode, as Node.js honours `NODE_OPTIONS`. caxa does not filter the environment of the application.
 
+#### T1.6 — Code in the directory a Bun executable is started in
+
+**Threat:** An executable that imports a package that was not compiled into it looks for it in the `node_modules` of the current directory and runs it. A project that such a program scans can plant the package. This happens in `bytecode` executables for names computed at run time and for files of external packages, and in AOT executables as soon as one package is left external or `--aot-allow-code-from-disk` is passed.
+
+**Mitigations:**
+
+- AOT executables with nothing left external refuse code that was not compiled into them
+- the README tells authors of programs that run in untrusted directories to use `--bun-mode aot` and leave nothing external
+
+**Residual risk:** High for programs with such imports that are started in untrusted directories; Low for AOT executables with nothing left external.
+
 ### 2. Archive Creation and Portable Node Bundling
 
 #### T2.1 — Portable runtime library confusion

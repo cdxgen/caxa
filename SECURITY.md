@@ -33,7 +33,7 @@ The following are considered genuine security issues in caxa:
 - **Unsafe extraction / path traversal** — A packaged payload can write files outside the intended extraction directory, overwrite unrelated host files, or bypass extraction path checks.
 - **Portable runtime bundling bypasses** — A packaged Node runtime or its supporting shared libraries are resolved from attacker-controlled locations instead of the intended bundled files.
 - **Command injection during build** — User-controlled values escape the intended `upx`, `cargo`, `bun`, or other subprocess command boundaries used by caxa.
-- **Code loaded from the build or run directory** — A `bunfig.toml`, `.env` or other file in a directory makes `bun build`, as caxa runs it, or a binary caxa built with Bun load or run something that was not packaged, apart from the Bun environment variables documented in the README.
+- **Code loaded from the build or run directory** — A `bunfig.toml`, `.env` or other file in a directory makes `bun build`, as caxa runs it, or a binary caxa built with Bun load or run something that was not packaged, apart from the Bun environment variables and the loading of code from disk documented in the README.
 - **Supply-chain integrity issues** — Compromise of published npm packages, release artifacts, GitHub Actions workflows, or the prebuilt Rust stub binaries.
 - **Extraction cache isolation failures** — A vulnerability that lets one packaged application incorrectly reuse or poison another application's extracted cache contents.
 - **Unexpected inclusion of sensitive files by default** — A default packaging behavior that unintentionally includes secrets, credentials, or host-specific sensitive material from the input tree.
