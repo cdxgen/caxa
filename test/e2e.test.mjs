@@ -3002,9 +3002,17 @@ function buildPrefetch(fixtureDir, outputBin) {
   });
 }
 
+// The identifier of the app a cache holds, or undefined while there is none:
+// the stub creates `apps/` before the app's own directory in it.
+function cachedAppId(cacheDir) {
+  const apps = path.join(cacheDir, "apps");
+  return fs.existsSync(apps) ? fs.readdirSync(apps)[0] : undefined;
+}
+
 // One app dir of a cache: member paths, lock and marker locations.
 function prefetchCache(cacheDir, attempt = "0") {
-  const id = fs.readdirSync(path.join(cacheDir, "apps"))[0];
+  const id = cachedAppId(cacheDir);
+  assert.ok(id, `no app in the cache ${cacheDir}`);
   const appDir = path.join(cacheDir, "apps", id, attempt);
   const lock = path.join(cacheDir, "locks", id, `${attempt}.prefetch`);
   const marker = path.join(appDir, ".caxa-prefetched");
@@ -3272,9 +3280,7 @@ test(
         let proven = false;
         try {
           pid = await waitFor(
-            () =>
-              fs.existsSync(path.join(cacheDir, "apps")) &&
-              prefetchCache(cacheDir).lockPid(),
+            () => cachedAppId(cacheDir) && prefetchCache(cacheDir).lockPid(),
             60000,
             2,
           );
