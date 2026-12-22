@@ -1,0 +1,25 @@
+README.md
+  s_a7f6131f87245a::t_1bdf6b8bdf9f32 273-274
+SECURITY.md
+  s_a7f6131f87245a::t_26b6b2d8c6ac38 36
+docs/THREAT_MODEL.md
+  s_a7f6131f87245a::t_f42093c83fe09b 123-133
+test/e2e.test.mjs
+  s_a7f6131f87245a::t_fdf5c9d1bbc16e 3992-4054
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7a654234e4666cf4181c2ed08fa17c27ce0a6ac6",
+  "prompts": {},
+  "sessions": {
+    "s_a7f6131f87245a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f70b0f6f-c733-4831-ba9c-fb06a34a44c6",
+        "model": "unknown"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
