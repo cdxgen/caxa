@@ -10,10 +10,11 @@ This is a high-performance fork of `caxa`. Version 4.0 rewrites the runtime stub
 - **`CAXA_APP_DIR`**: The application finds the directory it was extracted to in this variable, which a compiled executable needs since its own modules report virtual paths. See [Environment Variables](#environment-variables).
 - **Command files are always kept**: A file the command names through `{{caxa}}/...` is packaged whatever the excludes say, and the build fails when such a file is not in the input directory.
 - **Default excludes**: Top-level files named after cdxgen's build outputs are no longer excluded; see below.
+- **Own output is never packed**: With `--input . --output my-app`, the binary of the previous build used to be packed into the next one, unless its name was one of cdxgen's. The outputs of a build and their metadata files are now left out whatever they are called.
 
 ### Upgrading from 4.x
 
-Version 5 no longer excludes top-level files and directories whose names start with `cdxgen`, `cdx-` or `hbom`. These patterns were meant for cdxgen's own earlier build outputs and dropped other applications' files of the same names. If your input directory holds such files that must stay out of the binary, pass them to `--exclude`, along with any defaults you still want.
+Version 5 no longer excludes top-level files and directories whose names start with `cdxgen`, `cdx-` or `hbom`. These patterns were meant for cdxgen's own earlier build outputs and dropped other applications' files of the same names. The outputs of the running build are left out by themselves, but those of other builds are not: caxa warns when it packs a binary that caxa built. If your input directory holds such files that must stay out of the binary, pass them to `--exclude`, along with any defaults you still want, or build from a staging directory.
 
 ### What's new in v4.0.1
 

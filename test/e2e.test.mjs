@@ -3608,6 +3608,56 @@ test(
   },
 );
 
+test("caxa output in the input directory: rebuilding does not pack earlier outputs", () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-own-output-"));
+  const extension = process.platform === "win32" ? ".exe" : "";
+  // An --exclude of the caller's replaces the defaults, *.exe among them.
+  const build = (output, ...options) => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        path.resolve("build/index.mjs"),
+        "--input",
+        ".",
+        "--output",
+        `${output}${extension}`,
+        "--metadata-file",
+        `${path.basename(output)}.cdx.json`,
+        "--no-include-node",
+        ...options,
+        "--exclude",
+        "unused",
+        "--",
+        process.execPath,
+        "{{caxa}}/app.js",
+      ],
+      { cwd: fixtureDir, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return {
+      stderr: result.stderr,
+      size: fs.statSync(path.join(fixtureDir, `${output}${extension}`)).size,
+    };
+  };
+  try {
+    writeFiles(fixtureDir, { "app.js": "console.log('ok');" });
+    fs.mkdirSync(path.join(fixtureDir, "dist"));
+    for (const output of ["cdxgen", "dist/my-app"]) {
+      const first = build(output);
+      const second = build(output);
+      assert.ok(
+        second.size < first.size + 64 * 1024,
+        `${output} grew from ${first.size} to ${second.size} bytes`,
+      );
+      assert.doesNotMatch(second.stderr, new RegExp(`packing ‘${output}`));
+    }
+    // An output of another build is kept, since it may belong there.
+    assert.match(build("other").stderr, /packing ‘cdxgen(\.exe)?’ \(.* MB\)/);
+  } finally {
+    cleanup(fixtureDir);
+  }
+});
+
 test("caxa default excludes: no file name belongs to one application", async () => {
   const { defaultExcludes } = await import("../build/index.mjs");
   for (const name of [

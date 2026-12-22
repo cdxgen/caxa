@@ -2135,6 +2135,88 @@ async function validateOutput(output: string, force: boolean): Promise<void> {
   await removePath(output);
 }
 
+// A build's own output files, relative to the input. An output written into the
+// input directory (`--input . --output my-app`) is still there from the
+// previous build, and packing it would make the binary grow with every build.
+async function ownOutputFiles(
+  input: string,
+  targets: readonly { output: string; metadataFile?: string }[],
+): Promise<string[]> {
+  const inputRealPath = await fsp.realpath(input);
+  const own: string[] = [];
+  for (const { output, metadataFile = "binary-metadata.json" } of targets) {
+    for (const file of [
+      path.resolve(output),
+      path.resolve(path.dirname(output), metadataFile),
+    ]) {
+      const directory = await fsp
+        .realpath(path.dirname(file))
+        .catch(() => path.dirname(file));
+      const relative = path.relative(
+        inputRealPath,
+        path.join(directory, path.basename(file)),
+      );
+      if (
+        relative !== "" &&
+        relative.split(path.sep)[0] !== ".." &&
+        !path.isAbsolute(relative)
+      ) {
+        own.push(normalizeArchivePath(relative));
+      }
+    }
+  }
+  return own;
+}
+
+// Whether a file ends with the trailer of a binary that caxa built.
+async function isCaxaBinary(file: string): Promise<boolean> {
+  const handle = await fsp.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    for (const [magic, length] of [
+      [trailerMagic2, trailer2Size],
+      [trailerMagic, trailerSize],
+    ] as const) {
+      const found = Buffer.alloc(magic.length);
+      if (size > length) {
+        await handle.read(found, 0, found.length, size - length);
+        if (found.toString("latin1") === magic) {
+          return true;
+        }
+      }
+    }
+    return false;
+  } finally {
+    await handle.close();
+  }
+}
+
+// Other binaries built by caxa may be packed on purpose, so they are kept, but
+// one left over from another build is easy to miss and adds its whole size.
+async function warnAboutCaxaBinaries(
+  input: string,
+  files: readonly string[],
+  commandFiles: ReadonlySet<string>,
+): Promise<void> {
+  for (const file of files) {
+    if (commandFiles.has(file) || file.split("/").includes("node_modules")) {
+      continue;
+    }
+    const source = path.join(input, file);
+    const stat = await fsp.lstat(source);
+    // Even the stub alone is larger than this.
+    if (
+      stat.isFile() &&
+      stat.size > 256 * 1024 &&
+      (await isCaxaBinary(source).catch(() => false))
+    ) {
+      console.warn(
+        `caxa: packing ‘${file}’ (${(stat.size / 1e6).toFixed(1)} MB), which is itself a binary built by caxa. Use --exclude if it is left over from another build.`,
+      );
+    }
+  }
+}
+
 async function collectFiles(
   input: string,
   exclude: readonly string[],
@@ -3724,6 +3806,7 @@ async function planPayload({
   runtime,
   bun,
   directName,
+  targets,
 }: {
   input: string;
   exclude: readonly string[];
@@ -3732,6 +3815,8 @@ async function planPayload({
   bun?: ResolvedRuntime["bun"] & { info: BunInfo };
   // Set for --direct: the output's file name.
   directName?: string;
+  // Every output of the build, none of which is packed.
+  targets: readonly { output: string; metadataFile?: string }[];
 }): Promise<PayloadPlan> {
   const nodeName = path.basename(await fsp.realpath(process.execPath));
   const commandFiles = await resolveCommandFiles({
@@ -3765,7 +3850,13 @@ async function planPayload({
       })
     : undefined;
   try {
-    let files = await collectFiles(input, exclude, commandFiles);
+    const own = await ownOutputFiles(input, targets);
+    let files = (await collectFiles(input, exclude, commandFiles)).filter(
+      (file) =>
+        commandFiles.has(file) ||
+        !own.some((output) => file === output || file.startsWith(`${output}/`)),
+    );
+    await warnAboutCaxaBinaries(input, files, commandFiles);
     if (compiled && directName !== undefined) {
       const compiledFiles = new Set(compiled.inputs);
       const left = files.filter((file) => !compiledFiles.has(file));
@@ -3945,6 +4036,7 @@ export async function caxaBatch({
         runtime,
         bun: bunBuild && { ...bunBuild, info: bunInfo! },
         directName: direct ? path.basename(target.output) : undefined,
+        targets,
       });
       plans.push({ ...plan, lazyFiles: [] });
       plans[plans.length - 1].lazyFiles = await selectLazyMembers({
@@ -4160,6 +4252,7 @@ export default async function caxa({
     runtime: resolved.runtime,
     bun: resolved.bun && { ...resolved.bun, info: bunInfo! },
     directName: resolved.direct ? path.basename(output) : undefined,
+    targets: [{ output, metadataFile }],
   });
   const {
     commandFiles,
