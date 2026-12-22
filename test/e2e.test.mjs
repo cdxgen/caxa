@@ -1057,6 +1057,70 @@ test("caxa batch mode: --no-force is honored for targets without an explicit for
   }
 });
 
+test("caxa metadata file: absolute as given, relative next to the output", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-metadata-"));
+  const extension = process.platform === "win32" ? ".exe" : "";
+  const input = path.join(root, "input");
+  const out = path.join(root, "out");
+  const elsewhere = path.join(root, "elsewhere");
+  const command = [process.execPath, "{{caxa}}/index.js"];
+  const read = (file) =>
+    JSON.parse(fs.readFileSync(file, "utf8")).parentComponent.name;
+  const cli = (args) =>
+    execFileSync(
+      process.execPath,
+      ["build/index.mjs", "-i", input, "--no-include-node", ...args],
+      { stdio: "pipe" },
+    );
+  try {
+    for (const directory of [input, out, elsewhere]) fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(input, "index.js"), "");
+
+    const output = path.join(out, `single${extension}`);
+    const single = path.join(elsewhere, "single.json");
+    cli(["-o", output, "--metadata-file", single, "--", ...command]);
+    assert.equal(read(single), "single");
+
+    cli(["-o", output, "--metadata-file", "near.json", "--", ...command]);
+    assert.equal(read(path.join(out, "near.json")), "single");
+
+    const targets = [
+      {
+        output: path.join(out, `first${extension}`),
+        metadataFile: path.join(elsewhere, "first.json"),
+        command,
+      },
+      {
+        output: path.join(out, `second${extension}`),
+        metadataFile: "second.json",
+        command,
+      },
+    ];
+    const targetsFile = path.join(root, "targets.json");
+    fs.writeFileSync(targetsFile, JSON.stringify(targets));
+    cli(["--targets-file", targetsFile]);
+    assert.equal(read(path.join(elsewhere, "first.json")), "first");
+    assert.equal(read(path.join(out, "second.json")), "second");
+
+    const { default: caxa } = await import("../build/index.mjs");
+    const extensions = process.platform === "win32" ? [".exe"] : ["", ".sh"];
+    if (process.platform === "darwin") extensions.push(".app");
+    for (const suffix of extensions) {
+      const metadataFile = path.join(elsewhere, `api${suffix}.json`);
+      await caxa({
+        input,
+        output: path.join(out, `api${suffix}`),
+        metadataFile,
+        command,
+        includeNode: false,
+      });
+      assert.ok(fs.existsSync(metadataFile), suffix);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("caxa cli: variadic --upx-args values are forwarded to the UPX process", async () => {
   const fixtureDir = path.resolve("test/e2e-fixture-upx-args");
   const outputBin = path.resolve(

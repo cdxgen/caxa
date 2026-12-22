@@ -2104,7 +2104,8 @@ async function writeMetadataFile({
     ));
   }
   await writeJsonFile(
-    path.join(path.dirname(output), metadataFile),
+    // A relative path is next to the output; an absolute one is used as is.
+    path.resolve(path.dirname(output), metadataFile),
     {
       parentComponent,
       components,
