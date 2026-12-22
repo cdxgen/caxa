@@ -1,0 +1,19 @@
+source/index.mts
+  s_70fea12e586121::t_07e92ba43928cd 2155-2156,2163-2165,2167-2169,2173,2175,2181-2182,2185-2228,2230,2241-2242,2255-2256,2259-2263,2372,2381,2384,3116,3136,3152,3418-3473,3587-3588,3665-3670,3672-3685,3790-3797,3856,3952-3965,4051,4086,4178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "199ba4149fcbb95ca01935832b427cdc39e03e8d",
+  "prompts": {},
+  "sessions": {
+    "s_70fea12e586121": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c1ad341d-3173-4195-8128-b1de1e6ab6ac",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
