@@ -279,7 +279,7 @@ Options:
   -h, --help                             Display help for command.
 ```
 
-`--payload-format` is described under [Payload Formats](#payload-formats), `--lazy` and `--lazy-auto` under [Lazy Members](#lazy-members), and `--no-strip-node` under [Stripped Node Runtime](#stripped-node-runtime). With `--targets-file`, each target takes `output` and `command`, and optionally `metadataFile`, `identifier`, `uncompressionMessage` and `force`. Those are per-target only (the `--metadata-file`, `--identifier` and `-m` flags do not apply in batch mode); the build options, from `--exclude` to `--upx`, apply to every target.
+`--payload-format` is described under [Payload Formats](#payload-formats), `--lazy` and `--lazy-auto` under [Lazy Members](#lazy-members), and `--no-strip-node` under [Stripped Node Runtime](#stripped-node-runtime). A relative `--metadata-file` (or `metadataFile`) is resolved against the output's directory and an absolute one is used as is; its directory must exist. With `--targets-file`, each target takes `output` and `command`, and optionally `metadataFile`, `identifier`, `uncompressionMessage` and `force`. Those are per-target only (the `--metadata-file`, `--identifier` and `-m` flags do not apply in batch mode); the build options, from `--exclude` to `--upx`, apply to every target.
 
 ### Programmatic Usage
 
