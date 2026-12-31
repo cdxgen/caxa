@@ -1,0 +1,55 @@
+README.md
+  s_3c0da6deeee34e::t_2aed087c7a7daa 7-12,50,112,421-428,436-437,452,463,469-470
+SECURITY.md
+  s_ba44fc66fe0e57::t_5ae459334821b0 58,106
+docs/THREAT_MODEL.md
+  s_3c0da6deeee34e::t_3a971f500e343f 214,268-281,292,321
+package-lock.json
+  s_e9399d418be8b3::t_3bc81f2707a9a2 3,9
+package.json
+  s_e9399d418be8b3::t_efdf9b2de2a42b 3
+source/index.mts
+  s_3c0da6deeee34e::t_56abc7685d3bb7 4330,4418-4419,4421-4440,4450-4454,4459
+stubs/Cargo.lock
+  s_e9399d418be8b3::t_0cd3c92cad9f68 28
+stubs/Cargo.toml
+  s_e9399d418be8b3::t_6729dacd94a423 3
+stubs/src/main.rs
+  s_ba44fc66fe0e57::t_e18538702bd79d 43,221-222,229-231,423-580,588,600-607,1156-1157,1162-1163,1170-1171,1175,1180,2101-2114,2293-2294,2297,2701,2720-2730
+stubs/src/tests.rs
+  s_3c0da6deeee34e::t_9b3346bd16c571 1897-2033
+test/e2e.test.mjs
+  s_ba44fc66fe0e57::t_05e581913549d5 3347-3606
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "079ecdf00b63bce329089c74e6bbb923a657eeb9",
+  "prompts": {},
+  "sessions": {
+    "s_3c0da6deeee34e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cb1cdef2-917a-40e2-9038-9305392fa1f6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_ba44fc66fe0e57": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a2bf2f31-7be2-4ca8-8e04-abe412c239db",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_e9399d418be8b3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b93c261f-e57e-4291-b7a9-40f9a61003f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
