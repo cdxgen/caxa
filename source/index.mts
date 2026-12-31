@@ -4327,6 +4327,7 @@ export default async function caxa({
         stripIndent`
         #!/usr/bin/env sh
         export CAXA_APP_DIR="$(CDPATH= cd -- "$(dirname "$0")/application" && pwd -P)"
+        export CAXA_ARGV0="$0"
         ${command
           .map(
             (p) =>
@@ -4414,8 +4415,29 @@ export default async function caxa({
         let shellStub =
           stripIndent`
         #!/usr/bin/env sh
-        export CAXA_TMP="$(dirname $(mktemp))/caxa"
+        caxa_temp_dir="\${TMPDIR:-$(dirname $(mktemp))}"
+        export CAXA_TMP="\${caxa_temp_dir%/}/caxa"
         export CAXA_ID="${identifier}"
+        # The temp directory can be shared, so a root is used only if it is a
+        # directory of this user, or one of root that already holds the app,
+        # and only its owner can write to it. The native stub has the same rules.
+        caxa_uid="$(id -u)"
+        caxa_use_root() {
+          [ -e "$1" ] || [ -L "$1" ] || mkdir -m 755 "$1" 2>/dev/null
+          LC_ALL=C ls -ldn "$1" 2>/dev/null | (
+            read -r mode links owner rest
+            case "$mode" in d????-??-*) ;; *) exit 1 ;; esac
+            [ "$owner" = "$caxa_uid" ] && exit 0
+            [ "$owner" = 0 ] && [ -d "$1/apps/$CAXA_ID" ] && [ ! -d "$1/locks/$CAXA_ID" ]
+          )
+        }
+        if ! caxa_use_root "$CAXA_TMP"; then
+          CAXA_TMP="$CAXA_TMP-$caxa_uid"
+          if ! caxa_use_root "$CAXA_TMP"; then
+            echo "caxa: cannot use $CAXA_TMP: it is not a directory that only you can write to; set TMPDIR to one that is" >&2
+            exit 1
+          fi
+        fi
         while true
         do
           export CAXA_LOCK="$CAXA_TMP/locks/$CAXA_ID"
@@ -4425,12 +4447,16 @@ export default async function caxa({
           fi
           
           ${uncompressionMessage ? `echo "${uncompressionMessage}" >&2` : ""}
-          mkdir -p "$CAXA_LOCK" "$CAXA_APP"
-          tail -n+{{lines}} "$0" | tar -xz -C "$CAXA_APP"
+          (
+            umask go-w
+            mkdir -p "$CAXA_LOCK" "$CAXA_APP"
+            tail -n+{{lines}} "$0" | tar -xz -C "$CAXA_APP"
+          )
           rmdir "$CAXA_LOCK"
           break
         done
         export CAXA_APP_DIR="$(CDPATH= cd -- "$CAXA_APP" && pwd -P)"
+        export CAXA_ARGV0="$0"
         exec ${command
           .map((p) => `"${p.replace(/\{\{\s*caxa\s*}}/g, `"$CAXA_APP"`)}"`)
           .join(" ")} "$@"

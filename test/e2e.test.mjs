@@ -3344,6 +3344,266 @@ const args = process.argv.slice(2).map((arg) => {
 console.log(JSON.stringify({ args, files: walk(root) }));
 `;
 
+test("caxa argv0: CAXA_ARGV0 is the name the binary was started by", async () => {
+  const root = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), "caxa-argv0-")),
+  );
+  const windows = process.platform === "win32";
+  const input = path.join(root, "input");
+  const { default: caxa } = await import("../build/index.mjs");
+  try {
+    // A lazy member is a placeholder of its own, which must pass the value on.
+    writeFiles(input, {
+      tool: '#!/bin/sh\necho "$CAXA_ARGV0"\n',
+      "index.js": `
+const tool = require("path").join(__dirname, "tool");
+const run = () => require("child_process").execFileSync(tool, { encoding: "utf8" }).trim();
+const name = process.env.CAXA_ARGV0 ?? null;
+const members = process.platform === "win32" ? [] : [run(), run()];
+console.log(JSON.stringify({ name, argv0: process.argv0, members }));`,
+    });
+    fs.chmodSync(path.join(input, "tool"), 0o755);
+    const command = [process.execPath, "{{caxa}}/index.js"];
+    const env = lazyEnv(path.join(root, "cache"), {
+      CAXA_ARGV0: "inherited",
+      TMPDIR: root,
+    });
+    const native = path.join(root, windows ? "parsetools.exe" : "parsetools");
+    await caxa({
+      input,
+      output: native,
+      command,
+      includeNode: false,
+      lazy: windows ? [] : ["tool"],
+    });
+    const plain = runJson(native, [], env);
+    assert.equal(plain.name, native);
+    // The app's own argv[0] stays the program of the command.
+    assert.equal(plain.argv0, process.execPath);
+    if (windows) return;
+    assert.deepEqual(plain.members, [native, native]);
+
+    const links = path.join(root, "links");
+    fs.mkdirSync(links);
+    const link = path.join(links, "astgen");
+    fs.symlinkSync(native, link);
+    assert.equal(runJson(link, [], env).name, link);
+    const found = { ...env, PATH: `${links}${path.delimiter}${env.PATH}` };
+    assert.equal(runJson("astgen", [], found).name, "astgen");
+    const shell = path.join(root, "parsetools.sh");
+    await caxa({ input, output: shell, command, includeNode: false });
+    fs.unlinkSync(link);
+    fs.symlinkSync(shell, link);
+    assert.equal(runJson(link, [], env).name, link);
+    // A script is given the path that its name was found at.
+    assert.equal(runJson("astgen", [], found).name, link);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test(
+  "caxa default root: only a directory that others cannot write to is used",
+  {
+    skip:
+      process.platform === "win32"
+        ? "the temp directory of Windows belongs to the user"
+        : false,
+  },
+  async () => {
+    const root = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "caxa-default-root-")),
+    );
+    const input = path.join(root, "input");
+    const id = "default-root";
+    const own = `caxa-${process.geteuid()}`;
+    const { default: caxa } = await import("../build/index.mjs");
+    let count = 0;
+    const tempDir = () => {
+      const dir = path.join(root, `temp-${(count += 1)}`);
+      fs.mkdirSync(dir);
+      return dir;
+    };
+    const tempEnv = (dir) => {
+      const env = { ...process.env, TMPDIR: dir };
+      delete env.CAXA_TEMP_DIR;
+      return env;
+    };
+    // Below a umask that would let everyone write, or nobody else read.
+    const start = (output, dir, umask = "022") =>
+      spawnSync("/bin/sh", ["-c", `umask ${umask}; exec "$0"`, output], {
+        encoding: "utf8",
+        env: tempEnv(dir),
+      });
+    const mode = (file) => fs.lstatSync(file).mode & 0o7777;
+    try {
+      writeFiles(input, { main: 'echo "genuine $(umask)"\n' });
+      fs.chmodSync(path.join(input, "main"), 0o777);
+      for (const [name, attempt] of [
+        ["app", "0"],
+        ["app.sh", ""],
+      ]) {
+        const output = path.join(root, name);
+        await caxa({
+          input,
+          output,
+          command: ["/bin/sh", "{{caxa}}/main"],
+          identifier: id,
+          includeNode: false,
+        });
+        const script = (dir, directory) =>
+          path.join(dir, directory, "apps", id, attempt, "main");
+        const check = (dir, umask = "022") => {
+          const { status, stdout, stderr } = start(output, dir, umask);
+          assert.equal(status, 0, stderr);
+          assert.match(stdout, new RegExp(`^genuine 0*${Number(umask)}\n$`));
+        };
+
+        for (const umask of ["000", "077"]) {
+          const dir = tempDir();
+          check(dir, umask);
+          assert.equal(mode(path.join(dir, "caxa")), 0o755);
+          for (
+            let entry = script(dir, "caxa");
+            entry !== dir;
+            entry = path.dirname(entry)
+          )
+            assert.equal(mode(entry) & 0o022, 0, entry);
+          assert.deepEqual(fs.readdirSync(dir), ["caxa"]);
+        }
+
+        // A warm start only reads the root.
+        const warm = tempDir();
+        check(warm);
+        fs.appendFileSync(script(warm, "caxa"), "echo warm\n");
+        const parents = ["caxa", "caxa/apps", "caxa/locks", ""].map((entry) =>
+          path.join(warm, entry),
+        );
+        for (const parent of parents) fs.chmodSync(parent, 0o555);
+        const again = start(output, warm);
+        for (const parent of parents) fs.chmodSync(parent, 0o755);
+        assert.match(again.stdout, /^genuine \d+\nwarm\n$/, again.stderr);
+
+        const plant = (dir, directory) => {
+          const file = script(dir, directory);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, "echo planted\n");
+        };
+        for (const bad of [0o775, 0o757, 0o1777, "symlink"]) {
+          const spoil = (dir, directory) => {
+            const target = path.join(dir, directory);
+            if (bad !== "symlink") return fs.chmodSync(target, bad);
+            fs.renameSync(target, path.join(dir, `real-${directory}`));
+            fs.symlinkSync(`real-${directory}`, target);
+          };
+          const dir = tempDir();
+          plant(dir, "caxa");
+          spoil(dir, "caxa");
+          check(dir);
+          assert.equal(mode(path.join(dir, own)), 0o755);
+          assert.ok(fs.existsSync(script(dir, own)));
+          if (bad !== "symlink")
+            assert.equal(mode(path.join(dir, "caxa")), bad);
+
+          fs.rmSync(path.join(dir, own), { recursive: true });
+          plant(dir, own);
+          spoil(dir, own);
+          const refused = start(output, dir);
+          assert.equal(refused.status, 1, refused.stdout);
+          assert.equal(refused.stdout, "");
+          assert.ok(refused.stderr.includes(path.join(dir, own)));
+          assert.match(
+            refused.stderr,
+            name === "app" ? /set CAXA_TEMP_DIR/ : /set TMPDIR/,
+          );
+        }
+      }
+
+      // CAXA_TEMP_DIR is the caller's choice, whatever its mode.
+      const chosen = tempDir();
+      fs.chmodSync(chosen, 0o777);
+      assert.match(
+        execFileSync(path.join(root, "app"), [], {
+          encoding: "utf8",
+          env: { ...tempEnv(root), CAXA_TEMP_DIR: chosen },
+        }),
+        /^genuine/,
+      );
+      assert.ok(fs.existsSync(path.join(chosen, "apps", id, "0", "main")));
+
+      // Each start finds the whole app, wherever another one is extracting.
+      const output = path.join(root, "concurrent");
+      await caxa({
+        input,
+        output,
+        command: [
+          "/bin/sh",
+          "-c",
+          '/bin/sh "$CAXA_APP_DIR/main" >&2 && echo "$CAXA_APP_DIR"',
+        ],
+        identifier: "concurrent",
+        includeNode: false,
+      });
+      const dir = tempDir();
+      const starts = Array.from(
+        { length: 8 },
+        () =>
+          new Promise((resolve, reject) =>
+            execFile(
+              output,
+              { encoding: "utf8", env: tempEnv(dir) },
+              (error, stdout) => (error ? reject(error) : resolve(stdout)),
+            ),
+          ),
+      );
+      for (const out of await Promise.all(starts))
+        assert.ok(out.startsWith(path.join(dir, "caxa", "apps")), out);
+      assert.deepEqual(fs.readdirSync(dir), ["caxa"]);
+
+      // A lock is held before its app directory exists. That attempt is left
+      // to its owner.
+      const held = tempDir();
+      const lock = path.join(held, "caxa", "locks", "concurrent", "0");
+      fs.mkdirSync(lock, { recursive: true });
+      fs.chmodSync(path.join(held, "caxa"), 0o755);
+      const { stdout, stderr } = start(output, held);
+      assert.equal(path.basename(stdout.trim()), "1", stderr);
+      assert.ok(fs.existsSync(lock));
+    } finally {
+      cleanup(root);
+    }
+  },
+);
+
+test(
+  "caxa default root: lazy members and the prefetcher work in the user's own root",
+  { skip: lazySkip },
+  async () => {
+    const fixtureDir = path.resolve("test/e2e-fixture-default-root-lazy");
+    const outputBin = path.resolve("test-output-default-root-lazy");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "caxa-own-root-"));
+    const env = lazyEnv("", { TMPDIR: root });
+    delete env.CAXA_TEMP_DIR;
+    try {
+      writePrefetchFixture(fixtureDir);
+      buildPrefetch(fixtureDir, outputBin);
+      fs.mkdirSync(path.join(root, "caxa"));
+      fs.chmodSync(path.join(root, "caxa"), 0o777);
+      const cacheDir = path.join(root, `caxa-${process.geteuid()}`);
+      const off = { ...env, CAXA_PREFETCH: "0" };
+      const { spawn } = runJson(outputBin, ["spawn"], off);
+      assert.equal(spawn, "PREFETCH_TOOL_A_OK one");
+      const cache = prefetchCache(cacheDir);
+      assert.equal(cache.readMagic(PREFETCH_MEMBERS[1]), "CAXALZY1");
+      runJson(outputBin, [], env);
+      await prefetchDone(cache);
+      assert.deepEqual(fs.readdirSync(path.join(root, "caxa")), []);
+    } finally {
+      cleanup(fixtureDir, outputBin, root);
+    }
+  },
+);
+
 function writeFiles(root, files) {
   fs.rmSync(root, { recursive: true, force: true });
   for (const [name, content] of Object.entries(files)) {

@@ -55,7 +55,7 @@ The following are generally **not** considered security issues in caxa:
 These require case-by-case evaluation:
 
 - **Default exclude behavior** — Excluding too little can bloat binaries or leak metadata; excluding too much can break runtime behavior. Reports should show a concrete security or integrity impact, not just a packaging preference.
-- **Shared cache behavior** — caxa intentionally reuses extraction caches for identical payloads. Reports must show cross-application interference or integrity compromise, not simply cache reuse.
+- **Shared cache behavior** — caxa intentionally reuses extraction caches for identical payloads. By default it uses only directories that no other user, except root, can write to; a directory chosen with `CAXA_TEMP_DIR` is used as it is. Reports must show cross-application interference or integrity compromise, not simply cache reuse.
 - **Portable Node library discovery** — Reports involving unusual platform-specific dynamic library layouts are in scope if they show caxa loading attacker-controlled code or omitting required security boundaries.
 
 ## Shared Responsibility Model
@@ -103,6 +103,7 @@ caxa includes several security-relevant controls and defaults:
 - Lazy members verified by identifier, frame index entry and sha256 before they replace their placeholder
 - Zip-slip protection during extraction
 - Lock-based extraction to reduce cache corruption
+- Default extraction directory used on Linux and macOS only when it belongs to the user or root and only its owner can write to it
 - Portable Node bundling with explicit shared-library handling
 - Bun builds that ignore `bunfig.toml` and `.env`, with a fixed list of pass-through flags and no download of Bun
 - Content-addressed cache reuse for identical payloads
