@@ -1894,6 +1894,143 @@ fn eager_order_is_largest_first_without_lazy_frames() {
     assert_eq!(eager_order(&frames, &lazy), vec![1, 4, 0, 2]);
 }
 
+#[cfg(unix)]
+#[test]
+fn argv0_is_exported_unchanged_or_not_at_all() {
+    use std::os::unix::ffi::OsStringExt;
+    let exported = |argv0: Option<OsString>| {
+        let mut cmd = Command::new("app");
+        export_argv0(&mut cmd, argv0);
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned())))
+            .collect();
+        envs
+    };
+    let not_utf8 = OsString::from_vec(b"dir/ast\xffgen".to_vec());
+    assert_eq!(
+        exported(Some(not_utf8.clone())),
+        [("CAXA_ARGV0".into(), Some(not_utf8))]
+    );
+    // None removes an inherited value.
+    assert_eq!(exported(None), [("CAXA_ARGV0".into(), None)]);
+}
+
+// --- default extraction root ---
+
+#[cfg(unix)]
+mod default_root {
+    use super::super::default_root;
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ID: &str = "root-id";
+
+    fn mkdir(dir: &Path, mode: u32) {
+        fs::create_dir_all(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(dir: &Path) -> u32 {
+        fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn trust_depends_on_type_owner_and_mode() {
+        let dir = 0o040000;
+        for mode in [0o755, 0o700, 0o555, 0o1755] {
+            assert!(root_is_trusted(true, 1000, dir | mode, 1000), "{mode:o}");
+            assert!(root_is_trusted(true, 0, dir | mode, 1000), "root's, {mode:o}");
+            assert!(!root_is_trusted(true, 1001, dir | mode, 1000), "another's, {mode:o}");
+            assert!(
+                !root_is_trusted(true, 1000, dir | mode, 0),
+                "another's for root, {mode:o}"
+            );
+            assert!(!root_is_trusted(false, 1000, mode, 1000), "no directory, {mode:o}");
+        }
+        for mode in [0o775, 0o757, 0o777, 0o1777, 0o720, 0o702] {
+            assert!(!root_is_trusted(true, 1000, dir | mode, 1000), "{mode:o}");
+            assert!(!root_is_trusted(true, 0, dir | mode, 1000), "root's, {mode:o}");
+        }
+    }
+
+    #[test]
+    fn concurrent_starts_create_one_shared_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_dir = temp.path().join("missing");
+        let barrier = std::sync::Barrier::new(16);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let root = default_root(&temp_dir, ID, effective_uid()).unwrap();
+                    assert_eq!(root, temp_dir.join("caxa"));
+                });
+            }
+        });
+        assert_eq!(mode(&temp_dir.join("caxa")), 0o755);
+        assert_eq!(fs::read_dir(&temp_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_untrusted_root_is_avoided_and_left_alone() {
+        let euid = effective_uid();
+        let own_name = format!("caxa-{euid}");
+        for bad in [0o775, 0o757, 0o1777] {
+            let temp = tempfile::tempdir().unwrap();
+            let shared = temp.path().join("caxa");
+            mkdir(&shared.join("apps").join(ID).join("0"), 0o755);
+            mkdir(&shared, bad);
+            let own = temp.path().join(&own_name);
+            assert_eq!(default_root(temp.path(), ID, euid).unwrap(), own);
+            assert_eq!((mode(&shared), mode(&own)), (bad, 0o755));
+
+            // The user's own directory is held to the same rules.
+            mkdir(&own, bad);
+            let error = default_root(temp.path(), ID, euid).unwrap_err();
+            assert!(error.contains(own.to_str().unwrap()), "{error}");
+            assert!(error.contains("set CAXA_TEMP_DIR"), "{error}");
+        }
+
+        // A symlink, even to a directory that would be trusted, and a file.
+        let temp = tempfile::tempdir().unwrap();
+        mkdir(&temp.path().join("target"), 0o755);
+        symlink(&temp.path().join("target"), &temp.path().join("caxa")).unwrap();
+        let own = temp.path().join(&own_name);
+        assert_eq!(default_root(temp.path(), ID, euid).unwrap(), own);
+        fs::remove_dir(&own).unwrap();
+        fs::write(&own, b"").unwrap();
+        default_root(temp.path(), ID, euid).unwrap_err();
+
+        // A directory of another user, seen from a made-up one. When the tests
+        // run as root, that directory is root's, but does not hold the app.
+        let temp = tempfile::tempdir().unwrap();
+        mkdir(&temp.path().join("caxa"), 0o755);
+        mkdir(&temp.path().join("caxa-54321"), 0o755);
+        default_root(temp.path(), ID, 54321).unwrap_err();
+    }
+
+    #[test]
+    fn a_root_of_root_serves_only_the_apps_it_holds() {
+        if effective_uid() != 0 {
+            eprintln!("skipped: only root can create a directory of root");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("caxa");
+        mkdir(&shared, 0o755);
+        let serves = || use_root(&shared, ID, 54321).is_ok();
+        assert!(!serves());
+        // An attempt whose lock remains is not ready; the next one is.
+        mkdir(&shared.join("apps").join(ID).join("0"), 0o755);
+        mkdir(&shared.join("locks").join(ID).join("0"), 0o755);
+        assert!(!serves());
+        mkdir(&shared.join("apps").join(ID).join("1"), 0o755);
+        assert!(serves());
+        assert_eq!(default_root(temp.path(), ID, 54321).unwrap(), shared);
+    }
+}
+
 // --- background prefetch ---
 
 #[cfg(unix)]

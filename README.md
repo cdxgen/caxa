@@ -4,6 +4,12 @@
 
 This is a high-performance fork of `caxa`. Version 4.0 rewrites the runtime stub in Rust and is built for large applications: the payload is compressed and extracted in parallel frames, executables that most runs never touch are extracted on first use, large files decode straight into place, and the bundled Node runtime is stripped. Version 3.0 introduced portable Node bundling and zstd-compressed native payloads on top of the build/runtime improvements from the 2.x line. Version 3.1 focused on binary size and startup latency: high-ratio zstd payloads by default, a leaner UPX strategy, and an on-disk V8 compile cache.
 
+### What's new in v5.0.2
+
+- **Shared temporary directories**: On Linux and macOS, the default extraction directory is used only when no other user, except root, can write to it. Otherwise the application extracts to a directory of its own user, `os.tmpdir()/caxa-<uid>`, so another local user can no longer plant a program in `/tmp/caxa`, and a second user of the same machine no longer gets a permission error. Caches that only their owner can write to stay valid. A cache that is writable by its group, as some container images prepare it, is no longer used unless `CAXA_TEMP_DIR` names it. See [Temporary Directory](#temporary-directory).
+- **`CAXA_ARGV0`**: The application finds the name it was started by in this variable, so one binary can offer several commands through symlinks. See [Environment Variables](#environment-variables).
+- **Simultaneous first starts**: Two processes that start a native binary for the first time at the same moment no longer extract into the same directory.
+
 ### What's new in v5.0
 
 - **Bun runtime**: `--runtime bun --entry <file>` compiles the application with Bun 1.5.0 or later and packs the executable with its native tools and data, in place of Node.js. `--direct` writes Bun's executable without a stub, so it can be code signed. See [Bun Runtime](#bun-runtime).
@@ -41,7 +47,7 @@ See [Upgrading from 3.x](#upgrading-from-3x) for what changes for existing build
 Most builds need no changes. What does change:
 
 - **Payload format**: Native zstd outputs now default to payload format v2 (`CAXAIDX2` trailer plus a frame index). Every binary carries its own stub, so a 4.0 binary runs wherever a 3.x binary ran. Only tools that parse caxa binaries themselves, and custom stubs passed with `--stub` that predate v2, need `--payload-format v1`. `.sh` and `.app` outputs are unchanged.
-- **Cache directories**: The extraction protocol (`apps/<identifier>/<attempt>` plus `locks/`) is unchanged, but payload bytes differ, so a 4.0 build gets a new content-addressed identifier and extracts once into a new directory. caxa never removes other identifiers' directories; clear old ones under `CAXA_TEMP_DIR` (default `os.tmpdir()/caxa`) yourself if disk space matters.
+- **Cache directories**: The extraction protocol (`apps/<identifier>/<attempt>` plus `locks/`) is unchanged, but payload bytes differ, so a 4.0 build gets a new content-addressed identifier and extracts once into a new directory. caxa never removes other identifiers' directories; clear old ones under `CAXA_TEMP_DIR` (default `os.tmpdir()/caxa` or `os.tmpdir()/caxa-<uid>`) yourself if disk space matters.
 - **Stripped Node**: The bundled Node executable is stripped by default and, on macOS, signed ad hoc, so its checksum no longer matches the Node release and native stack traces lose Node's internal C++ function names. Stripping needs `strip` on Linux build hosts, and `strip` plus `codesign` (Xcode Command Line Tools) on macOS; without them caxa warns and bundles Node unstripped. `--no-strip-node` (or `stripNode: false`) restores the 3.x behaviour.
 - **`CAXA_EXECUTABLE`**: The stub now sets `CAXA_EXECUTABLE` in the app's environment to the absolute path of the caxa binary, and the app's child processes inherit it.
 - **Lazy members are opt-in**: Nothing is lazy unless the build passes `--lazy`, `--lazy-auto`, `CAXA_LAZY` or `CAXA_LAZY_AUTO`. Before turning them on, check that the app only ever executes the files they select.
@@ -103,7 +109,7 @@ Whether you use UPX or not, the final binary structure follows this layout:
 5.  **Footer**: A JSON block near the end of the file.
 6.  **Trailer**: A fixed-size binary trailer storing the payload offset, payload size and footer size, plus the index offset and size for v2.
 
-When executed, the stub reads the trailer and validates the footer and frame index before it touches the disk. On a cold start it extracts the payload into the cache directory under a lock, decoding frames on parallel threads and, on Unix, writing a placeholder for each lazy member; a warm start reuses the directory. It then points `NODE_COMPILE_CACHE` at that directory if the command runs Node, sets `CAXA_EXECUTABLE` to its own path and `CAXA_APP_DIR` to the extracted directory, spawns the background prefetcher if placeholders remain (Unix), and runs the command from the footer. On Unix it replaces itself with the command's process (`execve`), skipping the portable runtime's shell wrapper; on Windows it runs the command as a child and passes its exit code on. On the first run the V8 compile cache is populated; subsequent runs reuse it for faster startup.
+When executed, the stub reads the trailer and validates the footer and frame index before it touches the disk. On a cold start it extracts the payload into the cache directory under a lock, decoding frames on parallel threads and, on Unix, writing a placeholder for each lazy member; a warm start reuses the directory. It then points `NODE_COMPILE_CACHE` at that directory if the command runs Node, sets `CAXA_EXECUTABLE` to its own path, `CAXA_ARGV0` to the name it was started by and `CAXA_APP_DIR` to the extracted directory, spawns the background prefetcher if placeholders remain (Unix), and runs the command from the footer. On Unix it replaces itself with the command's process (`execve`), skipping the portable runtime's shell wrapper; on Windows it runs the command as a child and passes its exit code on. On the first run the V8 compile cache is populated; subsequent runs reuse it for faster startup.
 
 #### Payload Formats
 
@@ -412,12 +418,22 @@ The options mirror the CLI flags:
 
 By default, the application extracts to the system temporary directory (`os.tmpdir()` joined with `caxa`).
 
+On Linux and macOS other users may be able to write to that directory, as they can to `/tmp`, and an application that is already extracted is run as it is. The default directory is therefore used only if it is a real directory (not a symlink), belongs to the current user or to root, and is writable by its owner alone. caxa creates it with mode 0755, and nothing the stub puts below it is writable by group or others, whatever the umask. If `caxa` does not qualify, the application uses `caxa-<uid>` next to it, with the effective user ID, under the same rules. If that does not qualify either, it stops with a message that names the directory.
+
+A directory that belongs to root, for example in a container image that started the application once as root during the build, serves every user the applications it already holds, without writing to it. An application it does not hold is extracted to `caxa-<uid>`.
+
+A directory that does not qualify is never repaired. Do not repair it with `chmod` either: files that others put there while they could write to it look like any other files. Delete it instead.
+
+On Windows the temporary directory belongs to the user, so nothing is checked there.
+
 To override this location (e.g., for containerized environments with read-only `/tmp`), set the environment variable `CAXA_TEMP_DIR`:
 
 ```bash
 export CAXA_TEMP_DIR=/var/opt/my-app
 ./my-app
 ```
+
+A directory named this way is used as it is, without any of these checks, so choose one that untrusted users cannot write to. `.sh` outputs apply the same checks to the default directory but do not read `CAXA_TEMP_DIR`; set `TMPDIR` for them.
 
 #### V8 Compile Cache
 
@@ -433,7 +449,7 @@ Requires the bundled runtime to be Node.js 22 or newer; it is ignored otherwise 
 
 | Variable                     | Effect                                                                                                                        |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `CAXA_TEMP_DIR`              | Overrides the extraction root (default: `os.tmpdir()/caxa`).                                                                  |
+| `CAXA_TEMP_DIR`              | Overrides the extraction root, unchecked (default: `os.tmpdir()/caxa`, or `caxa-<uid>` next to it; see above).                |
 | `CAXA_ZSTD_LEVEL`            | Build-time only. Overrides the default zstd compression level (19). Lower values build faster at the cost of a larger binary. |
 | `CAXA_ZSTD_WORKERS`          | Build-time only. Worker threads compressing zstd payload frames (default: all cores). `0` restores the single-stream payload. |
 | `CAXA_ZSTD_FRAME`            | Build-time only. Frame size in bytes for chunked zstd payloads (default: 8388608, minimum: 65536).                            |
@@ -444,10 +460,13 @@ Requires the bundled runtime to be Node.js 22 or newer; it is ignored otherwise 
 | `CAXA_PREFETCH_APP`          | Internal. Set by the stub for its own prefetcher process; never visible to the app.                                           |
 | `CAXA_EXECUTABLE`            | Set by the stub for the app: absolute path of the caxa binary. Lazy-member placeholders read it to find the payload.          |
 | `CAXA_APP_DIR`               | Set for the app: the extracted application directory, described below. An inherited value is always overwritten.              |
+| `CAXA_ARGV0`                 | Set for the app: the name the binary was started by, described below. An inherited value never reaches the app.               |
 | `NODE_COMPILE_CACHE`         | If set, used verbatim as the V8 compile-cache directory for the child process.                                                |
 | `CAXA_DISABLE_COMPILE_CACHE` | If set, the stub does not configure a compile cache.                                                                          |
 
 `CAXA_APP_DIR` is for programs that cannot find their own files, such as a compiled executable that reports virtual paths for its modules. It is an absolute path, on Linux and macOS with symlinks resolved, so it can differ in spelling from the `{{caxa}}` substitution (`/private/var/...` and `/var/...` on macOS). Native binaries, `.sh` outputs and `.app` bundles (where it is `Contents/Resources/application`) all set it. Child processes inherit it, so treat it as a hint about where the app is, not as proof of it.
+
+`CAXA_ARGV0` is for an application that offers several commands behind one binary, for example through a symlink `astgen -> parsetools`. It is the `argv[0]` of the binary, unchanged: whatever the caller passed, which for a shell is the command as typed (`astgen`, `./astgen` or `/usr/local/bin/astgen`), so take its base name. `CAXA_EXECUTABLE` has symlinks resolved and names `parsetools` in each case. The variable is not set when there is no `argv[0]`, and the application's own `argv[0]` is still the program of its command. `.sh` outputs and `.app` bundles set it to the script's `$0`, which is a path even when the script was found through `PATH`. Child processes inherit the variable, and one of them may be another caxa application or a copy of this one that was started without its stub, so believe it only when `CAXA_APP_DIR` is the application's own directory.
 
 #### Supply Chain Security
 

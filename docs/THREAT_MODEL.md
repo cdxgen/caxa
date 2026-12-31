@@ -211,7 +211,7 @@ Trust boundary 4: caxa process ←→ external tools (`bun`, `cargo`, `zig`, `up
 - failed extraction removes partial directories and locks
 - content-addressed identifiers permit reuse only when payload contents match
 
-**Residual risk:** Medium — a local attacker with write access to the cache directory can still interfere unless the host is isolated.
+**Residual risk:** Medium — a local attacker with write access to the cache directory can still interfere unless the host is isolated. T3.8 describes how the default directory is kept from other users.
 
 #### T3.4 — Lazy member placeholders
 
@@ -265,6 +265,20 @@ Trust boundary 4: caxa process ←→ external tools (`bun`, `cargo`, `zig`, `up
 
 **Residual risk:** Low — a process the app starts can change the value for its own children, as with any environment variable.
 
+#### T3.8: Planted cache in a shared temp directory
+
+**Threat:** Another local user creates the default extraction directory (`/tmp/caxa` on Linux) first and puts a program at `apps/<identifier>/<attempt>`. The identifier of a released binary is public, and an existing application directory without a lock is run as it is.
+
+**Mitigations:**
+
+- on Linux and macOS the native stub and the `.sh` launcher use a default directory only when `lstat` shows a real directory, owned by the effective user or root and not writable by group or others; otherwise they use `caxa-<euid>` under the same rules, or stop
+- the directory is created first and then judged by what is there, so losing a race to create it gives the attacker nothing
+- it is created with mode 0755, and the stub extracts with group and other write permission masked, so a permissive umask does not open the directories below it
+- an untrusted directory is avoided and never repaired, because entries made while others could write there cannot be told apart
+- the prefetcher accepts only application directories below a root that passes the same check
+
+**Residual risk:** Low. The temp directory itself must be sticky, as `/tmp` is, or writable by the user alone; otherwise others can rename what is in it. Another user can still occupy both names, which stops the application with an error. Files the application writes into its own directory, such as the V8 compile cache, follow the application's umask. `CAXA_TEMP_DIR` is not checked, and on Windows the temp directory belongs to the user.
+
 ### 4. Shell Stub Mode
 
 #### T4.1 — Shell execution environment influence
@@ -275,7 +289,7 @@ Trust boundary 4: caxa process ←→ external tools (`bun`, `cargo`, `zig`, `up
 
 - shell mode is explicitly limited and documented
 - shell stubs remain gzip-only, reducing format complexity in this path
-- users can override `CAXA_TEMP_DIR` deliberately for controlled environments
+- the default extraction directory is checked as described in T3.8, and users can set `TMPDIR` for controlled environments
 
 **Residual risk:** Medium — shell execution inherits more host behavior than the native Rust stub path.
 
@@ -304,6 +318,7 @@ Trust boundary 4: caxa process ←→ external tools (`bun`, `cargo`, `zig`, `up
 | Build process safety    | Array-based subprocess invocation, minimized shell usage                          |
 | Runtime portability     | Explicit runtime dependency discovery and packaged library wrappers               |
 | Cache reuse integrity   | Payload-derived identifiers for identical builds                                  |
+| Cache ownership         | Default directory must belong to the user or root, writable by its owner alone    |
 | Artifact hygiene        | Conservative default excludes for docs, tests, sourcemaps, declarations, metadata |
 | Dependency minimization | Two runtime npm dependencies (`archiver`, `@cdxgen/cdx-purl`)                     |
 

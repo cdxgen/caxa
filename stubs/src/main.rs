@@ -40,6 +40,7 @@
 //! writes the `.caxa-prefetched` marker when done, and exits 0 on any error.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -217,12 +218,17 @@ fn main() {
             fatal(&format!("binary corrupted: {e}"))
         }
     };
+    #[cfg(unix)]
+    let umask = CacheUmask::apply();
     let app_dir =
         prepare_application(&exe, &layout).unwrap_or_else(|e| fatal(&format!("failed to prepare application: {e}")));
     // Spawn the background prefetcher before the app replaces this process,
     // on the cold start and on a warm start that still finds placeholders.
     #[cfg(unix)]
     spawn_prefetcher(&exe, &layout, &app_dir);
+    // The app gets the caller's umask back; the prefetcher keeps this one.
+    #[cfg(unix)]
+    drop(umask);
     let code = run(&layout.config, &exe, &app_dir).unwrap_or_else(|e| fatal(&format!("execution failed: {e}")));
     process::exit(code);
 }
@@ -414,18 +420,172 @@ fn inspect_binary(exe: &Path) -> Result<Layout> {
     })
 }
 
-fn temp_root() -> PathBuf {
-    match env::var_os("CAXA_TEMP_DIR") {
-        Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => env::temp_dir().join("caxa"),
+/// The root the caller chose with CAXA_TEMP_DIR, which is used as it is.
+fn explicit_root() -> Option<PathBuf> {
+    env::var_os("CAXA_TEMP_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The extraction root for the app `id`. The default root is checked on Unix
+/// only: the temp directory of Windows belongs to the user.
+fn temp_root(id: &str) -> Result<PathBuf> {
+    if let Some(root) = explicit_root() {
+        return Ok(root);
+    }
+    #[cfg(unix)]
+    return default_root(&env::temp_dir(), id, effective_uid());
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        Ok(env::temp_dir().join("caxa"))
+    }
+}
+
+// --- default extraction root (Unix only) ---
+//
+// The temp directory can be shared, as /tmp is on Linux, and an app directory
+// without a lock is run as it is. So a default root must be one that no other
+// user, except root, can have put anything in. A root that fails the check is
+// left alone and never repaired with chmod: what others put below it while they
+// could write there looks like any other entry.
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The default roots, in order of preference: the one that every user would
+/// share, then the user's own.
+#[cfg(unix)]
+fn default_roots(temp_dir: &Path, euid: u32) -> [PathBuf; 2] {
+    [temp_dir.join("caxa"), temp_dir.join(format!("caxa-{euid}"))]
+}
+
+/// The first default root that this user can use for the app `id`.
+#[cfg(unix)]
+fn default_root(temp_dir: &Path, id: &str, euid: u32) -> Result<PathBuf> {
+    let [shared, own] = default_roots(temp_dir, euid);
+    if use_root(&shared, id, euid).is_ok() {
+        return Ok(shared);
+    }
+    match use_root(&own, id, euid) {
+        Ok(()) => Ok(own),
+        Err(e) => Err(format!(
+            "cannot use {}: {e}; set CAXA_TEMP_DIR to a directory that only you can write to",
+            own.display()
+        )),
+    }
+}
+
+/// Check the root `dir`, after creating it when it is missing. A root owned by
+/// root holds the apps that a container image was built with, for example.
+/// Another user cannot add to it, so it only serves the apps it already has.
+#[cfg(unix)]
+fn use_root(dir: &Path, id: &str, euid: u32) -> Result<()> {
+    if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        create_root(dir).map_err(|e| e.to_string())?;
+    }
+    if check_root(dir, euid)? == euid || has_app(dir, id) {
+        return Ok(());
+    }
+    Err("it belongs to root and does not hold this application".into())
+}
+
+/// Create a root with mode 0755 whatever the umask. Another process may create
+/// `dir` first, which is no error: the caller checks what is there.
+#[cfg(unix)]
+fn create_root(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o755).create(dir) {
+        // Only adds the bits that the umask removed. Without them the root
+        // still serves its owner.
+        Ok(()) => {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The owner of the root `dir`, when it is trusted (see `root_is_trusted`).
+#[cfg(unix)]
+fn check_root(dir: &Path, euid: u32) -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if root_is_trusted(metadata.is_dir(), metadata.uid(), metadata.mode(), euid) {
+        return Ok(metadata.uid());
+    }
+    Err("it is not a directory that only you or root can write to".into())
+}
+
+/// Judge the lstat result of a root: a real directory (a symlink is not one),
+/// owned by the effective user or by root, and writable by its owner alone.
+#[cfg(unix)]
+fn root_is_trusted(is_dir: bool, owner: u32, mode: u32, euid: u32) -> bool {
+    is_dir && (owner == euid || owner == 0) && mode & 0o022 == 0
+}
+
+/// Whether `root` holds an attempt of the app `id` that is ready to run.
+#[cfg(unix)]
+fn has_app(root: &Path, id: &str) -> bool {
+    (0u32..)
+        .map(|attempt| Path::new(id).join(attempt.to_string()))
+        .take_while(|app| root.join("apps").join(app).is_dir())
+        .any(|app| !root.join("locks").join(app).exists())
+}
+
+/// While this lives, group and others cannot write to what the process creates
+/// in a default root, whatever the umask, so the mode of the root also holds for
+/// everything the stub puts below it. The umask belongs to the whole process:
+/// apply and drop it while no other thread runs.
+#[cfg(unix)]
+struct CacheUmask(Option<libc::mode_t>);
+
+#[cfg(unix)]
+impl CacheUmask {
+    fn apply() -> Self {
+        // SAFETY: umask has no preconditions and cannot fail.
+        Self(explicit_root().is_none().then(|| unsafe {
+            let umask = libc::umask(0o077);
+            libc::umask(umask | 0o022);
+            umask
+        }))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CacheUmask {
+    fn drop(&mut self) {
+        if let Some(umask) = self.0 {
+            // SAFETY: as in `apply`.
+            unsafe { libc::umask(umask) };
+        }
+    }
+}
+
+/// Create the lock directory of an attempt. False when another process holds it.
+fn take_lock(lock_dir: &Path) -> io::Result<bool> {
+    if let Some(parent) = lock_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::create_dir(lock_dir) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
 /// Directory protocol (unchanged from caxa 3, so existing caches stay valid):
 /// apps/<id>/<attempt> is valid when locks/<id>/<attempt> does not exist.
 fn prepare_application(exe: &Path, layout: &Layout) -> Result<PathBuf> {
-    let root = temp_root();
     let id = &layout.config.identifier;
+    let root = temp_root(id)?;
     for attempt in 0u32.. {
         let app_dir = root.join("apps").join(id).join(attempt.to_string());
         let lock_dir = root.join("locks").join(id).join(attempt.to_string());
@@ -437,7 +597,14 @@ fn prepare_application(exe: &Path, layout: &Layout) -> Result<PathBuf> {
             continue;
         }
 
-        fs::create_dir_all(&lock_dir).map_err(|e| format!("failed to create lock: {e}"))?;
+        if !take_lock(&lock_dir).map_err(|e| format!("failed to create lock: {e}"))? {
+            continue;
+        }
+        // Another process may have finished this attempt since the check above.
+        if app_dir.is_dir() {
+            let _ = fs::remove_dir(&lock_dir);
+            return Ok(app_dir);
+        }
 
         let done = Arc::new(AtomicBool::new(false));
         let ticker = (!layout.config.uncompression_message.is_empty()).then(|| {
@@ -986,26 +1153,31 @@ fn placeholder_target(exe: &Path, member: &str) -> Result<PathBuf> {
 /// original argv (argv[0] included) and environment. Never returns.
 fn run_placeholder(exe: &Path, placeholder: Placeholder) -> ! {
     let target = placeholder_target(exe, &placeholder.path);
+    #[cfg(unix)]
+    let umask = CacheUmask::apply();
     let result = target.clone().and_then(|target| {
         materialize_member(&placeholder, &target)?;
         Ok(target)
     });
+    #[cfg(unix)]
+    drop(umask);
     match result {
         Ok(target) => {
             let err = exec_path(&target);
             fatal(&format!("failed to exec {}: {err}", target.display()))
         }
         Err(e) => {
-            let id_dir = target
+            // A placeholder that is not at its member path is a stray copy.
+            let stale = target
                 .ok()
                 .and_then(|t| strip_member(&t, &placeholder.path))
                 .and_then(|app| app.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| temp_root().join("apps").join(&placeholder.identifier));
+                .unwrap_or_else(|| exe.to_path_buf());
             fatal(&format!(
                 "lazy member '{}' of '{}' is unavailable: {e}; run the caxa binary again, or delete {}",
                 placeholder.path,
                 placeholder.identifier,
-                id_dir.display()
+                stale.display()
             ))
         }
     }
@@ -1926,8 +2098,20 @@ fn close_inherited_fds() {
 /// it must be dropped before this process exits.
 #[cfg(unix)]
 fn try_prefetch(exe: &Path, requested: Option<&std::ffi::OsStr>) -> Option<PrefetchLock> {
-    let root = fs::canonicalize(temp_root()).unwrap_or_else(|_| temp_root());
-    try_prefetch_in(exe, requested, &root)
+    let roots = match explicit_root() {
+        Some(root) => vec![root],
+        None => {
+            let euid = effective_uid();
+            let mut roots = default_roots(&env::temp_dir(), euid).to_vec();
+            roots.retain(|root| check_root(root, euid).is_ok());
+            roots
+        }
+    };
+    // The app dir is below one root at most; the others reject it.
+    roots.into_iter().find_map(|root| {
+        let root = fs::canonicalize(&root).unwrap_or(root);
+        try_prefetch_in(exe, requested, &root)
+    })
 }
 
 /// Everything a prefetcher does, against an explicit temp root so tests can
@@ -2106,10 +2290,11 @@ fn spawn_prefetcher(exe: &Path, layout: &Layout, app_dir: &Path) {
     {
         return;
     }
-    let Some(attempt) = app_dir.file_name().and_then(|s| s.to_str()) else {
+    // `<root>/apps/<identifier>/<attempt>`
+    let (Some(attempt), Some(root)) = (app_dir.file_name().and_then(|s| s.to_str()), app_dir.ancestors().nth(3)) else {
         return;
     };
-    let lock = prefetch_lock_path(&temp_root(), &layout.config.identifier, attempt);
+    let lock = prefetch_lock_path(root, &layout.config.identifier, attempt);
     if lock.exists() && prefetch_lock_live(&lock) {
         return;
     }
@@ -2513,6 +2698,7 @@ fn run(config: &Config, exe: &Path, app_dir: &Path) -> Result<i32> {
     cmd.env("CAXA_EXECUTABLE", caxa_exe);
     // Replaces an inherited value, such as the one of an outer caxa app.
     cmd.env("CAXA_APP_DIR", exported_app_dir(app_dir));
+    export_argv0(&mut cmd, env::args_os().next());
     // The prefetch variable is only meaningful to this binary's own prefetch
     // mode; the app must never see it, not even an inherited one.
     cmd.env_remove(PREFETCH_ENV);
@@ -2529,6 +2715,17 @@ fn run(config: &Config, exe: &Path, app_dir: &Path) -> Result<i32> {
         let status = cmd.status().map_err(|e| e.to_string())?;
         Ok(status.code().unwrap_or(1))
     }
+}
+
+/// The name this binary was started by, as CAXA_ARGV0: an app that offers
+/// several commands through symlinks to one binary cannot tell them apart by
+/// CAXA_EXECUTABLE, which has symlinks resolved. An inherited value never
+/// reaches the app, not even when there is no argv[0] to replace it.
+fn export_argv0(cmd: &mut Command, argv0: Option<OsString>) {
+    match argv0 {
+        Some(argv0) => cmd.env("CAXA_ARGV0", argv0),
+        None => cmd.env_remove("CAXA_ARGV0"),
+    };
 }
 
 /// The app dir as CAXA_APP_DIR: absolute, so it survives a change of directory,
